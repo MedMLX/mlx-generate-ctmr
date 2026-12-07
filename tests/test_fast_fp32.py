@@ -169,6 +169,7 @@ def test_depth_slabs_match_whole_volume(
     trilinear: bool,
 ) -> None:
     """A convolution packed and run in depth slabs equals the whole-volume one bitwise."""
+    from medmlx_core import nax_conv as medmlx_nax_conv
     from medmlx_core.group_norm import group_norm_affine
 
     from mlx_generate_ctmr import _nax_conv
@@ -213,7 +214,7 @@ def test_depth_slabs_match_whole_volume(
     whole = run()
     plane = (out_spatial[1] + 2) * (out_spatial[2] + 2) * (channels + -channels % 16) * 4
     # Two-deep slabs: interior slab edges on every boundary and a short last slab.
-    monkeypatch.setattr(_nax_conv, "_SLAB_PACK_BYTES", 4 * plane)
+    monkeypatch.setattr(medmlx_nax_conv, "_SLAB_PACK_BYTES", 4 * plane)
     slabbed = run()
     np.testing.assert_array_equal(slabbed, whole)
 
