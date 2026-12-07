@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import IndexedUpdates, MlxRuntime
+    from medmlx_core.typing import MlxRuntime
 
     from mlx_generate_ctmr._types import Array, VaeArithmetic, VaeConstructor
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from itertools import product
 
 from medmlx_core import ops
 from medmlx_core.layout import require_ncdhw
@@ -36,55 +35,17 @@ def scan_interval(
 ) -> tuple[int, int, int]:
     """``int(roi * (1-overlap))``, or 1 if 0; ``roi`` when it equals that axis."""
 
-    _check_roi(roi)
+    patch = _check_roi(roi)
     _check_overlap(overlap)
     spatial = _spatial3(image_size, name="image_size")
     interval: list[int] = []
-    for size, window in zip(spatial, _check_roi(roi), strict=True):
+    for size, window in zip(spatial, patch, strict=True):
         if window == size:
             interval.append(window)
             continue
         step = int(window * (1.0 - float(overlap)))
         interval.append(step if step > 0 else 1)
     return interval[0], interval[1], interval[2]
-
-
-def dense_patch_slices(
-    image_size: Sequence[int],
-    patch_size: Sequence[int],
-    interval: Sequence[int],
-) -> tuple[tuple[slice, slice, slice], ...]:
-    """Window slices; last start is pulled back so the patch stays inside."""
-
-    spatial = _spatial3(image_size, name="image_size")
-    patch = _check_roi(patch_size)
-    steps = _spatial3(interval, name="interval")
-    starts: list[list[int]] = []
-    for size, window, step in zip(spatial, patch, steps, strict=True):
-        if step < 1:
-            raise ValueError(f"interval must be positive; got {tuple(steps)}")
-        count = int(math.ceil(float(size) / float(step)))
-        last = next(
-            (index for index in range(count) if index * step + window >= size),
-            None,
-        )
-        n_starts = 1 if last is None else last + 1
-        axis_starts: list[int] = []
-        for index in range(n_starts):
-            start = index * step
-            start -= max(start + window - size, 0)
-            axis_starts.append(start)
-        starts.append(axis_starts)
-    windows: list[tuple[slice, slice, slice]] = []
-    for depth, height, width in product(*starts):
-        windows.append(
-            (
-                slice(depth, depth + patch[0]),
-                slice(height, height + patch[1]),
-                slice(width, width + patch[2]),
-            )
-        )
-    return tuple(windows)
 
 
 def gaussian_importance_ncdhw(
@@ -137,6 +98,7 @@ def sliding_window_ncdhw(
         ValueError: If ``mode`` is not ``"gaussian"``, ``z_scale`` is not 4, the
             window or overlap is invalid, or ``predict`` returns the wrong size.
     """
+    from medmlx_core.sliding_window import dense_patch_slices
 
     require_ncdhw(latent, name="sliding-window latent")
     if mode != DEFAULT_MODE:
@@ -150,9 +112,10 @@ def sliding_window_ncdhw(
     interval = scan_interval(spatial, roi_size, overlap)
     windows = dense_patch_slices(spatial, roi_size, interval)
     weights = gaussian_importance_ncdhw(roi_size, mx=mx, sigma_scale=sigma_scale)
-    weights = _nearest_resize_ncdhw(weights, z_scale, mx)
+    # Every decoded 4x4x4 block has the same weight as its latent voxel.
+    block_weights = weights[:, :, :, None, :, None, :, None]
+    weight_sum = mx.zeros((1, 1, *spatial), dtype=mx.float32)
     output: Array | None = None
-    weight_sum: Array | None = None
     for depth, height, width in windows:
         pred = predict(padded[:, :, depth, height, width])
         require_ncdhw(pred, name="sliding-window prediction")
@@ -166,21 +129,27 @@ def sliding_window_ncdhw(
                 (int(pred.shape[0]), int(pred.shape[1]), *out_spatial),
                 dtype=mx.float32,
             )
-            weight_sum = mx.zeros((1, 1, *out_spatial), dtype=mx.float32)
-        if cast(object, output) is None or weight_sum is None:
-            raise RuntimeError("sliding-window accumulator initialization failed")
-        output = cast("IndexedUpdates", output.at)[:, :, out_depth, out_height, out_width].add(
-            pred * weights
+        start = mx.array([depth.start, height.start, width.start])
+        weighted = mx.reshape(
+            _decoded_blocks(pred, roi_size, z_scale, mx) * block_weights, pred.shape
         )
-        weight_sum = cast("IndexedUpdates", weight_sum.at)[
-            :, :, out_depth, out_height, out_width
-        ].add(weights)
+        output = mx.slice_update(
+            output, output[:, :, out_depth, out_height, out_width] + weighted,
+            start * z_scale, axes=(2, 3, 4),
+        )
+        weight_sum = mx.slice_update(
+            weight_sum, weight_sum[:, :, depth, height, width] + weights, start, axes=(2, 3, 4)
+        )
         # Evaluate per window so the lazy graph does not keep every window's decoder
         # activations alive at once; this is what bounds peak memory when tiling.
         mx.eval(output, weight_sum)
-    if output is None or weight_sum is None:
+        del pred, weighted
+    if output is None:
         raise ValueError("sliding window produced no patches")
-    stitched = output / weight_sum
+    stitched = mx.reshape(
+        _decoded_blocks(output, spatial, z_scale, mx) / weight_sum[:, :, :, None, :, None, :, None],
+        output.shape,
+    )
     stitched = _crop_decoded_pads(stitched, pads, z_scale)
     mx.eval(stitched)
     return stitched
@@ -319,12 +288,10 @@ def _crop_decoded_pads(
     return decoded[:, :, slices[0], slices[1], slices[2]]
 
 
-def _nearest_resize_ncdhw(array: Array, scale: int, mx: MlxRuntime) -> Array:
-    """Resize NCDHW spatial axes by nearest-neighbor indexing."""
-    output = array
-    for axis in (2, 3, 4):
-        output = mx.repeat(output, scale, axis=axis)
-    return output
+def _decoded_blocks(array: Array, grid: tuple[int, int, int], scale: int, mx: MlxRuntime) -> Array:
+    """Expose the decoded voxels belonging to each latent cell for broadcasting."""
+    d, h, w = grid
+    return mx.reshape(array, (*array.shape[:2], d, scale, h, scale, w, scale))
 
 
 def _require_output_scale(pred: Array, roi: tuple[int, int, int], z_scale: int) -> None:

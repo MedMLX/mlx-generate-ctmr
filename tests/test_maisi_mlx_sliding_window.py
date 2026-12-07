@@ -24,10 +24,6 @@ if TYPE_CHECKING:
 
     from mlx_generate_ctmr._types import Array
 
-_LATENT = 8
-_ROI = (6, 6, 6)
-
-
 def _nearest_x4(latent: Array, mx: MlxRuntime) -> Array:
     """Produce a simple nearest-neighbor 4x decoded window."""
     image = mx.mean(latent, axis=1, keepdims=True)
@@ -36,11 +32,12 @@ def _nearest_x4(latent: Array, mx: MlxRuntime) -> Array:
     return image
 
 
-def _ramp_latent(mx: MlxRuntime) -> Array:
+def _ramp_latent(spatial: tuple[int, int, int], mx: MlxRuntime) -> Array:
     """Build a deterministic native latent ramp."""
-    axes = [np.arange(_LATENT, dtype=np.float32) * scale for scale in (1.0, 0.1, 0.01)]
+    axes = [np.arange(size, dtype=np.float32) * scale
+            for size, scale in zip(spatial, (1.0, 0.1, 0.01), strict=True)]
     ramp = axes[0][:, None, None] + axes[1][None, :, None] + axes[2][None, None, :]
-    return as_fp32(np.broadcast_to(ramp, (1, 4, _LATENT, _LATENT, _LATENT)).copy(), mx)
+    return as_fp32(np.broadcast_to(ramp, (1, 4, *spatial)).copy(), mx)
 
 
 class _TorchDecoder(torch.nn.Module):
@@ -58,21 +55,30 @@ class _TorchDecoder(torch.nn.Module):
 
 
 @pytest.mark.parametrize("window_dependent", [False, True])
-def test_window_blending_matches_pinned_monai(mx: MlxRuntime, window_dependent: bool) -> None:
+@pytest.mark.parametrize(("spatial", "roi", "overlap"), [
+    ((8, 8, 8), (6, 6, 6), DEFAULT_OVERLAP),
+    ((3, 7, 5), (4, 4, 6), 0.5),
+    ((4, 8, 4), (4, 4, 4), 0.0),
+    ((7, 7, 7), (4, 4, 4), 0.0),
+])
+def test_window_blending_matches_pinned_monai(
+    mx: MlxRuntime, window_dependent: bool, spatial: tuple[int, int, int],
+    roi: tuple[int, int, int], overlap: float,
+) -> None:
     """Compare overlapping Gaussian blending with MONAI's SlidingWindowInferer."""
-    latent = _ramp_latent(mx)
+    latent = _ramp_latent(spatial, mx)
 
     def predict(window: Array) -> Array:
         """Decode one window like the Torch fixture decoder."""
         image = _nearest_x4(window, mx)
         return image + mx.mean(window) if window_dependent else image
 
-    tiled = sliding_window_ncdhw(latent, predict, mx=mx, roi=_ROI, overlap=DEFAULT_OVERLAP)
+    tiled = sliding_window_ncdhw(latent, predict, mx=mx, roi=roi, overlap=overlap)
     actual = as_numpy(tiled)
     inferer = SlidingWindowInferer(
-        roi_size=list(_ROI),
+        roi_size=list(roi),
         sw_batch_size=1,
-        overlap=DEFAULT_OVERLAP,
+        overlap=overlap,
         mode="gaussian",
         sigma_scale=0.125,
         progress=False,

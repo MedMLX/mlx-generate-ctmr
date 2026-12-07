@@ -23,7 +23,7 @@ Generate synthetic 3D CT and MRI on Apple Silicon with NVIDIA NV-Generate and na
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-generate-ctmr-ct` | 1.9 GB | 10.8 GiB | 256³ CT from a mask, ControlNet + four-window decode |
+| `mlx-generate-ctmr-ct` | 1.9 GB | 7.6 GiB (M5 Max, source), 10.8 GiB (v0.8.1) | 256³ CT from a mask, ControlNet + four-window decode |
 | `mlx-generate-ctmr-mr-brain` | 806 MB | 8.1 GiB | 256×256×128 MR-Brain, guided batch 2 |
 | `mlx-generate-ctmr-mr` | 806 MB | 8.1 GiB | 128×256×256 general MR |
 

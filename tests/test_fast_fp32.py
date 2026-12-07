@@ -216,3 +216,35 @@ def test_depth_slabs_match_whole_volume(
     monkeypatch.setattr(_nax_conv, "_SLAB_PACK_BYTES", 4 * plane)
     slabbed = run()
     np.testing.assert_array_equal(slabbed, whole)
+
+
+@pytest.mark.parametrize("channels", [64, 128], ids=["identity", "projected"])
+def test_vae_residual_slabs_preserve_full_volume(
+    metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch, channels: int
+) -> None:
+    """Keep both global norms, interior halos and the short final slab bit-identical."""
+    from mlx_generate_ctmr import fast_fp32
+    from mlx_generate_ctmr._nax_conv import nax_available
+
+    if not nax_available(metal):
+        pytest.skip("requires NAX")
+    rng = np.random.default_rng(19)
+
+    def values(*shape: int) -> Array:
+        return metal.array((0.1 * rng.standard_normal(shape)).astype(np.float32))
+
+    image = values(1, channels, 19, 8, 12)
+    conv1 = (values(64, channels, 3, 3, 3), values(64))
+    conv2 = (values(64, 64, 3, 3, 3), values(64))
+    norm1, norm2 = (values(channels), values(channels)), (values(64), values(64))
+    shortcut = (values(64, channels, 1, 1, 1), values(64)) if channels != 64 else None
+
+    def result() -> NDArray[np.uint32]:
+        output = fast_fp32.vae_resblock_ncdhw(
+            [image], conv1, conv2, norm1, norm2, shortcut, num_groups=32, eps=1e-6, mx=metal
+        )
+        return np.asarray(output, dtype=np.float32).view(np.uint32)
+
+    reference = result()
+    monkeypatch.setattr(fast_fp32, "_VAE_SLAB_THRESHOLD", 0)
+    np.testing.assert_array_equal(result(), reference)

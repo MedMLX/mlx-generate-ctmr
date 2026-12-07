@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 import math
 import weakref
+from collections import deque
 from collections.abc import Iterable, Mapping
 
 from medmlx_core import ops
@@ -72,6 +73,7 @@ from mlx_generate_ctmr.source_vae import (
 # Packed weights keyed by (id(weight), upsample). The weak reference both
 # validates that the id still names the same array and evicts on collection.
 _packed: dict[tuple[int, bool], tuple[weakref.ref[Array], Array]] = {}
+_VAE_SLAB_THRESHOLD = 2 * 1024**3  # bytes per full-resolution output feature map
 
 
 def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime) -> Array:
@@ -317,6 +319,18 @@ def vae_resblock_ncdhw(
     both packed convolution copies and both outputs alive at once. Evaluation
     boundaries do not change any value.
     """
+    # At the released CT resolution a single 64-channel feature map exceeds
+    # 2 GiB. The 64/128-channel NAX convolutions use unsplit tap reductions.
+    shape = state[0].shape
+    if (
+        shape[0] == 1 and shape[1] in (64, 128) and conv1[0].shape[0] == 64
+        and conv2[0].shape == (64, 64, 3, 3, 3) and num_groups == 32
+        and math.prod(shape[2:]) * 64 * 4 >= _VAE_SLAB_THRESHOLD
+        and shape[3] * shape[4] % 4 == 0 and _use_nax(state[0], conv1[0], mx)
+    ):
+        return _slabbed_vae_resblock(
+            state, conv1, conv2, norm1, norm2, shortcut, num_groups=num_groups, eps=eps, mx=mx
+        )
     array = state.pop()
     hidden = norm_conv3d_ncdhw(
         array, *conv1, norm=norm1, num_groups=num_groups, eps=eps, apply_silu=True, mx=mx
@@ -338,6 +352,84 @@ def vae_resblock_ncdhw(
     del hidden, skip
     mx.eval(output)
     return output
+
+
+def _slabbed_vae_resblock(
+    state: list[Array],
+    conv1: tuple[Array, Array],
+    conv2: tuple[Array, Array],
+    norm1: tuple[Array, Array],
+    norm2: tuple[Array, Array],
+    shortcut: tuple[Array, Array] | None,
+    *,
+    num_groups: int,
+    eps: float,
+    mx: MlxRuntime,
+) -> Array:
+    """Run both 3x3x3 convolutions with one halo plane and whole-volume group statistics.
+
+    Hidden slabs are retired as the second convolution consumes them. Project the
+    shortcut for the same slab so its full-resolution tensor never has to coexist
+    with the input and the hidden feature map.
+    """
+    source = state.pop()
+    depth = source.shape[2]
+    spans = [(start, min(start + 8, depth)) for start in range(0, depth, 8)]
+    affine = group_norm_affine(source, *norm1, groups=num_groups, eps=eps, mx=mx)
+    packed = _pack(conv1[0], upsample=False, mx=mx)
+    pending: deque[Array] = deque()
+    for start, stop in spans:
+        left, right = max(0, start - 1), min(depth, stop + 1)
+        window = nax_conv3d(
+            source[:, :, left:right], packed, conv1[1], affine=affine, silu=True, mx=mx
+        )
+        slab = mx.contiguous(window[:, :, start - left : stop - left])
+        mx.eval(slab)
+        pending.append(slab)
+        del window, slab
+
+    # Each group is independent. Assemble complete spatial volumes for a few
+    # groups at a time to preserve the native reduction order inside every group.
+    channels = conv1[0].shape[0]
+    group_size = channels // num_groups
+    channel_step = group_size * max(1, 16 // group_size)
+    affines: list[Array] = []
+    for start in range(0, channels, channel_step):
+        stop = min(start + channel_step, channels)
+        group = mx.concatenate([part[:, start:stop] for part in pending], axis=2)
+        factors = group_norm_affine(
+            group, norm2[0][start:stop], norm2[1][start:stop],
+            groups=(stop - start) // group_size, eps=eps, mx=mx,
+        )
+        mx.eval(factors)
+        affines.append(factors)
+        del group
+    affine = mx.concatenate(affines)
+    packed = _pack(conv2[0], upsample=False, mx=mx)
+    previous_edge: Array | None = None
+    finished: list[Array] = []
+    for start, stop in spans:
+        current = pending.popleft()
+        neighbors = [current] if previous_edge is None else [previous_edge, current]
+        if pending:
+            neighbors.append(pending[0][:, :, :1])
+        left, right = max(0, start - 1), min(depth, stop + 1)
+        skip = source[:, :, left:right]
+        if shortcut is not None:
+            skip = pointwise_conv_ncdhw(skip, *shortcut, mx=mx)
+        window = nax_conv3d(
+            mx.concatenate(neighbors, axis=2), packed, conv2[1],
+            affine=affine, silu=True, residual=skip, mx=mx,
+        )
+        slab = mx.contiguous(window[:, :, start - left : stop - left])
+        previous_edge = mx.contiguous(current[:, :, -1:])
+        mx.eval(slab, previous_edge)
+        finished.append(slab)
+        del skip, current, neighbors, window, slab
+    del source
+    result = mx.concatenate(finished, axis=2)
+    mx.eval(result)
+    return result
 
 
 def trilinear_conv3d_ncdhw(array: Array, weight: Array, bias: Array, *, mx: MlxRuntime) -> Array:
