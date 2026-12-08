@@ -49,7 +49,7 @@ from medmlx_core.maisi import (
 )
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.runtime import import_mlx, mlx_default_device_name, probe_mlx_runtime
-from medmlx_core.volumes import read_volume, write_like
+from medmlx_core.volumes import read_volume, save_nifti, write_like
 
 from mlx_generate_ctmr._morphology import fill_label_envelope_holes
 from mlx_generate_ctmr._nifti import ImageFileError, NiftiImage, nib
@@ -927,7 +927,7 @@ def _run_from_mask(
     # Write only an accepted mask: a rejected one must leave no output that
     # blocks a corrected rerun into the same directory.
     output.mkdir(parents=True, exist_ok=True)
-    nib.save(canonical_mask, str(prepared))
+    save_nifti(canonical_mask, prepared)
     started = time.perf_counter()
     try:
         label, spacing_mm, affine = load_mask_ncdhw(prepared)
@@ -1545,7 +1545,7 @@ def prepare_maisi_mask(source: Path, destination: Path) -> MaskFacts:
 
     canonical, facts = _read_maisi_mask(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(canonical, str(destination))
+    save_nifti(canonical, destination)
     return facts
 
 
@@ -1638,7 +1638,7 @@ def validate_output_pair(image_path: Path, label_path: Path) -> PairFacts:
         label_data = label_data.astype(np.uint8)
         header = label.header.copy()
         header.set_data_dtype(np.uint8)
-        nib.save(nib.Nifti1Image(label_data, label.affine, header), str(label_path))
+        save_nifti(nib.Nifti1Image(label_data, label.affine, header), label_path)
     return {
         "shape": image_facts["shape"],
         "image_dtype": image_facts["dtype"],
@@ -1933,7 +1933,7 @@ def _write_geometry_mask(path: Path, labels: HostArray, affine: HostArray) -> No
     """Write categorical mask values with the supplied affine."""
     image = nib.Nifti1Image(labels.astype(np.int16), affine)
     image.header.set_data_dtype(np.int16)
-    nib.save(image, str(path))
+    save_nifti(image, path)
 
 
 def _run_archive_paired(

@@ -19,6 +19,7 @@ import numpy as np
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import artifact
 from medmlx_core.runtime import import_mlx
+from medmlx_core.volumes import save_nifti
 
 from mlx_generate_ctmr._nifti import nib
 from mlx_generate_ctmr._records import RunResult
@@ -345,7 +346,7 @@ def _execute_image(
         destination.parent.mkdir(parents=True, exist_ok=True)
         output = nib.Nifti1Image(result.image[0, 0], result.affine)
         output.header.set_xyzt_units("mm", "unknown")
-        nib.save(output, destination)
+        save_nifti(output, destination)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ModelExecutionError(f"NV-Generate-{config.name} MLX failed: {exc}") from exc
     return {

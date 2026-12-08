@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from os import PathLike
 from typing import Literal, Protocol, cast
 
@@ -74,6 +75,18 @@ class NiftiImage(Protocol):
 
     def set_sform(self, affine: HostArray, code: int) -> None:
         """Set the sform affine and code."""
+        ...
+
+    def to_filename(self, filename: PathArg) -> None:
+        """Write the image to a path using its format."""
+        ...
+
+    def to_stream(self, io_obj: io.IOBase) -> None:
+        """Serialize the complete single-file NIfTI to a stream."""
+        ...
+
+    def set_filename(self, filename: str) -> None:
+        """Record the file path on the image's file map."""
         ...
 
 
