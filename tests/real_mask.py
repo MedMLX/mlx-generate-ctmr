@@ -3,16 +3,16 @@
 from pathlib import Path
 
 import numpy as np
+from medmlx_core.volumes import read_volume
 
 from mlx_generate_ctmr._arrays import FloatArray, IntArray
-from mlx_generate_ctmr._nifti import nib
 
 
 def real_ct_image(size: int) -> FloatArray:
     """Return an HCC-TACE CT cube in the MAISI encoder's clipped intensity units."""
     root = Path.home() / ".cache/medmlx/test-data"
-    source = nib.load(root / "hcc_063_ct.nii.gz")
-    crop = np.asarray(source.dataobj, dtype=np.float32)[
+    source = read_volume(root / "hcc_063_ct.nii.gz", role="ct", dtype=None)
+    crop = np.asarray(source.data, dtype=np.float32)[
         100:100 + size, 210:210 + size, 55:55 + size,
     ]
     if crop.shape != (size,) * 3:
@@ -28,9 +28,12 @@ def real_liver_mask() -> IntArray:
     """
     root = Path.home() / ".cache/medmlx/test-data"
     region = (slice(100, 116), slice(210, 226), slice(55, 71))
-    ct = np.asarray(nib.load(root / "hcc_063_ct.nii.gz").dataobj, dtype=np.float32)[region]
-    liver = np.asarray(nib.load(root / "hcc_063_liver.nii.gz").dataobj, dtype=np.int16)[region] > 0
-    tumor = np.asarray(nib.load(root / "hcc_063_tumor.nii.gz").dataobj, dtype=np.int16)[region] > 0
+    ct_vol = read_volume(root / "hcc_063_ct.nii.gz", role="ct", dtype=None)
+    liver_vol = read_volume(root / "hcc_063_liver.nii.gz", role="liver", dtype=None)
+    tumor_vol = read_volume(root / "hcc_063_tumor.nii.gz", role="tumor", dtype=None)
+    ct = np.asarray(ct_vol.data, dtype=np.float32)[region]
+    liver = np.asarray(liver_vol.data, dtype=np.int16)[region] > 0
+    tumor = np.asarray(tumor_vol.data, dtype=np.int16)[region] > 0
     labels = np.where(ct > -500, 200, 0).astype(np.int16)
     labels[liver] = 1
     labels[tumor] = 26

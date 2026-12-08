@@ -39,7 +39,7 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.2,<0.4",
+  "medmlx-core[nifti]>=0.3.6,<0.4",
   # Pin the MLX release used for Apple Silicon inference and reviewer validation.
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
@@ -63,6 +63,7 @@ MedMLX = "https://github.com/MedMLX/medmlx"
 
 [dependency-groups]
 dev = [
+  "hypothesis>=6.140,<7",
   "pyright==1.1.414",
   "pytest>=8.4,<10",
   "ruff>=0.13,<1",
@@ -117,6 +118,9 @@ ban-relative-imports = "all"
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", ]
+
+[tool.uv.sources]
+medmlx-core = { path = "../medmlx/packages/core", editable = true }
 
 [tool.hatch.build.targets.sdist]
 only-include = [

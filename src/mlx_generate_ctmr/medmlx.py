@@ -25,7 +25,7 @@ from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, cast
 
-from mlx_generate_ctmr._arrays import HostArray, NumericArray
+from mlx_generate_ctmr._arrays import Float64Array, HostArray, NumericArray
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -49,10 +49,10 @@ from medmlx_core.maisi import (
 )
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.runtime import import_mlx, mlx_default_device_name, probe_mlx_runtime
-from medmlx_core.volumes import read_volume, save_nifti, write_like
+from medmlx_core.transforms import orient, orientation_transform
+from medmlx_core.volumes import read_volume, write_like, write_volume
 
 from mlx_generate_ctmr._morphology import fill_label_envelope_holes
-from mlx_generate_ctmr._nifti import ImageFileError, NiftiImage, nib
 from mlx_generate_ctmr._records import (
     Catalog,
     ImageFacts,
@@ -915,7 +915,7 @@ def _run_from_mask(
     )
     prepared = output / _PREPARED_MASK
     try:
-        canonical_mask, mask_facts = _read_maisi_mask(mask_path)
+        mask_data, mask_affine, mask_facts = _read_maisi_mask(mask_path)
         try:
             require_supported_production_shape(mask_facts["shape"])
         except ValueError as exc:
@@ -927,7 +927,7 @@ def _run_from_mask(
     # Write only an accepted mask: a rejected one must leave no output that
     # blocks a corrected rerun into the same directory.
     output.mkdir(parents=True, exist_ok=True)
-    save_nifti(canonical_mask, prepared)
+    write_volume(prepared, mask_data, mask_affine, dtype=mask_data.dtype.type)
     started = time.perf_counter()
     try:
         label, spacing_mm, affine = load_mask_ncdhw(prepared)
@@ -1494,38 +1494,6 @@ def _child_seed(root_seed: int, stage: str) -> int:
     return int.from_bytes(digest[:4], "big") & 0x7FFF_FFFF
 
 
-def _mask_in_millimeters(image: NiftiImage) -> NiftiImage:
-    """Normalize physical coordinates without resampling or changing categorical labels.
-
-    An unspecified spatial unit retains the runner's established mm interpretation.
-    Both coded forms and their translations follow the same unit conversion.
-    """
-    try:
-        spatial_unit, temporal_unit = image.header.get_xyzt_units()
-        scale = {"unknown": 1.0, "mm": 1.0, "meter": 1000.0, "micron": 0.001}[spatial_unit]
-    except KeyError as error:
-        raise InvalidInputError(
-            "MAISI mask NIfTI units must be mm, meter, micron or unknown"
-        ) from error
-    if spatial_unit == "mm":
-        return image
-    affine_mm = np.array(image.affine, dtype=np.float64, copy=True)
-    affine_mm[:3] *= scale
-    header = image.header.copy()
-    header.set_xyzt_units("mm", temporal_unit)
-    normalized = nib.Nifti1Image(np.asanyarray(image.dataobj), affine_mm, header)
-    for read_form, write_form in (
-        (image.get_qform, normalized.set_qform),
-        (image.get_sform, normalized.set_sform),
-    ):
-        form, code = read_form(coded=True)
-        form_mm = np.array(affine_mm if form is None else form, copy=True)
-        if form is not None:
-            form_mm[:3] *= scale
-        write_form(form_mm, code=int(code))
-    return normalized
-
-
 def prepare_maisi_mask(source: Path, destination: Path) -> MaskFacts:
     """Validate decoded MAISI labels and save their canonical RAS copy in millimeters.
 
@@ -1543,36 +1511,32 @@ def prepare_maisi_mask(source: Path, destination: Path) -> MaskFacts:
             outside 0..132 plus 200, or lack body label 200.
     """
 
-    canonical, facts = _read_maisi_mask(source)
+    data, affine, facts = _read_maisi_mask(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    save_nifti(canonical, destination)
+    write_volume(destination, data, affine, dtype=data.dtype.type)
     return facts
 
 
-def _read_maisi_mask(source: Path) -> tuple[NiftiImage, MaskFacts]:
-    """Validate a MAISI mask as ``prepare_maisi_mask`` does and return its canonical copy.
+def _read_maisi_mask(source: Path) -> tuple[HostArray, Float64Array, MaskFacts]:
+    """Validate a MAISI mask as ``prepare_maisi_mask`` does and return its canonical arrays.
 
     Nothing is written, so a caller can apply further checks before saving.
     """
-    try:
-        image = nib.load(str(source))
-    except (OSError, ValueError, ImageFileError) as exc:
-        raise InvalidInputError(f"Could not read MAISI mask NIfTI: {source}") from exc
-    if len(image.shape) != 3:
-        raise InvalidInputError(f"MAISI mask must be 3D; got shape {image.shape}")
-    canonical = nib.as_closest_canonical(_mask_in_millimeters(image))
-    shape = (
-        int(canonical.shape[0]),
-        int(canonical.shape[1]),
-        int(canonical.shape[2]),
+    volume = read_volume(source, role="MAISI mask", dtype=None)
+    ornt = orientation_transform(volume.affine, "RAS")
+    oriented_data, canonical_affine = orient(volume.data[None], volume.affine, "RAS")
+    data = oriented_data[0]
+    perm = np.argsort(ornt[:, 0])
+    shape = (int(data.shape[0]), int(data.shape[1]), int(data.shape[2]))
+    spacing = (
+        float(volume.zooms[int(perm[0])]),
+        float(volume.zooms[int(perm[1])]),
+        float(volume.zooms[int(perm[2])]),
     )
-    zooms = canonical.header.get_zooms()
-    spacing = (float(zooms[0]), float(zooms[1]), float(zooms[2]))
     try:
         validate_maisi_geometry(shape, spacing)
     except ValueError as error:
         raise InvalidInputError(str(error)) from error
-    data = np.asanyarray(canonical.dataobj)
     # NIfTI scaling can decode integer storage into fractional floating labels.
     floating_labels = np.issubdtype(data.dtype, np.floating)
     if floating_labels:
@@ -1600,9 +1564,7 @@ def _read_maisi_mask(source: Path) -> tuple[NiftiImage, MaskFacts]:
         )
     if floating_labels:
         data = data.astype(np.uint8)
-    header = canonical.header.copy()
-    header.set_data_dtype(data.dtype)
-    return nib.Nifti1Image(data, canonical.affine, header), {
+    return data, canonical_affine, {
         "shape": list(shape),
         "spacing": list(spacing),
         "labels": list(labels),
@@ -1612,15 +1574,18 @@ def _read_maisi_mask(source: Path) -> tuple[NiftiImage, MaskFacts]:
 def validate_output_pair(image_path: Path, label_path: Path) -> PairFacts:
     """Check the CT/label pair before replacing a valid floating label map with uint8."""
 
-    image, _image_data, image_facts = _load_validated_image(image_path)
-    label = nib.load(str(label_path))
-    if image.shape != label.shape:
+    image_affine, image_shape, image_facts = _load_validated_image(image_path)
+    try:
+        label = read_volume(label_path, role="MAISI label output", dtype=None)
+    except InvalidInputError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if image_shape != label.data.shape:
         raise RuntimeError(
-            f"NV-Generate-CT/label shape mismatch: image={image.shape}, label={label.shape}"
+            f"NV-Generate-CT/label shape mismatch: image={image_shape}, label={label.data.shape}"
         )
-    if not np.allclose(image.affine, label.affine, atol=1e-4):
+    if not np.allclose(image_affine, label.affine, atol=1e-4):
         raise RuntimeError("NV-Generate-CT and label do not share the same NIfTI affine")
-    label_data = np.asanyarray(label.dataobj)
+    label_data: HostArray = label.data
     if not np.issubdtype(label_data.dtype, np.integer):
         if not np.issubdtype(label_data.dtype, np.floating):
             raise RuntimeError(f"MAISI label output must be numeric; got {label_data.dtype}")
@@ -1636,9 +1601,7 @@ def validate_output_pair(image_path: Path, label_path: Path) -> PairFacts:
         raise RuntimeError("MAISI label output contains no labeled voxels")
     if np.issubdtype(label_data.dtype, np.floating):
         label_data = label_data.astype(np.uint8)
-        header = label.header.copy()
-        header.set_data_dtype(np.uint8)
-        save_nifti(nib.Nifti1Image(label_data, label.affine, header), label_path)
+        write_like(label_path, label_data, label, dtype=np.uint8)
     return {
         "shape": image_facts["shape"],
         "image_dtype": image_facts["dtype"],
@@ -1671,12 +1634,17 @@ def _report_artifact() -> Artifact:
     return artifact(kind="report", coordinate_space="not_applicable")
 
 
-def _load_validated_image(image_path: Path) -> tuple[NiftiImage, HostArray, ImageFacts]:
+def _load_validated_image(
+    image_path: Path,
+) -> tuple[Float64Array, tuple[int, ...], ImageFacts]:
     """Load the output NIfTI and reject non-finite, empty/constant, or all-air (every voxel <= -1000
     HU) data with RuntimeError.
     """
-    image = nib.load(str(image_path))
-    image_data = np.asanyarray(image.dataobj)
+    try:
+        image = read_volume(image_path, role="NV-Generate CT", dtype=None)
+    except InvalidInputError as exc:
+        raise RuntimeError(str(exc)) from exc
+    image_data = image.data
     numeric_image = cast(NumericArray, image_data)
     if not np.isfinite(image_data).all():
         raise RuntimeError("NV-Generate CT contains NaN or infinite voxels")
@@ -1685,10 +1653,10 @@ def _load_validated_image(image_path: Path) -> tuple[NiftiImage, HostArray, Imag
     if int(np.count_nonzero(numeric_image > -1000.0)) == 0:
         raise RuntimeError("NV-Generate-CT contains no non-air voxels")
     return (
-        image,
-        image_data,
+        image.affine,
+        image_data.shape,
         {
-            "shape": [int(image.shape[0]), int(image.shape[1]), int(image.shape[2])],
+            "shape": [int(image_data.shape[0]), int(image_data.shape[1]), int(image_data.shape[2])],
             "dtype": str(image_data.dtype),
         },
     )
@@ -1701,24 +1669,9 @@ def load_mask_ncdhw(path: Path) -> tuple[HostArray, tuple[float, float, float], 
     order and the float64 millimeter affine alongside the labels. This helper
     checks rank and spacing length; it casts label values without checking their meaning.
     """
-    image = _mask_in_millimeters(_load_nifti1(path))
-    data = np.asanyarray(image.dataobj)
-    if data.ndim != 3:
-        raise InvalidInputError(f"MAISI mask must be 3D; got {data.shape}")
-    label = np.asarray(data, dtype=np.int16)[None, None, ...]
-    zooms = image.header.get_zooms()
-    if len(zooms) < 3:
-        raise InvalidInputError(f"MAISI mask needs 3D spacing; got {zooms}")
-    spacing = (float(zooms[0]), float(zooms[1]), float(zooms[2]))
-    return label, spacing, np.asarray(image.affine, dtype=np.float64)
-
-
-def _load_nifti1(path: Path) -> NiftiImage:
-    """Load and validate a NIfTI-1 image."""
-    image: object = nib.load(str(path))
-    if not isinstance(image, nib.Nifti1Image):
-        raise InvalidInputError(f"MAISI mask must be NIfTI-1; got {type(image).__name__}")
-    return image
+    volume = read_volume(path, role="MAISI mask", dtype=None)
+    label = np.asarray(volume.data, dtype=np.int16)[None, None, ...]
+    return label, volume.zooms, volume.affine
 
 
 def _load_ct_network(
@@ -1929,11 +1882,9 @@ def _with_mask_geometry(
     return replace(options, body_regions=tuple(body_regions), geometry=geometry)
 
 
-def _write_geometry_mask(path: Path, labels: HostArray, affine: HostArray) -> None:
+def _write_geometry_mask(path: Path, labels: HostArray, affine: Float64Array) -> None:
     """Write categorical mask values with the supplied affine."""
-    image = nib.Nifti1Image(labels.astype(np.int16), affine)
-    image.header.set_data_dtype(np.int16)
-    save_nifti(image, path)
+    write_volume(path, labels, affine, dtype=np.int16)
 
 
 def _run_archive_paired(

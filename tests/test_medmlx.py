@@ -15,12 +15,12 @@ from fixture_parameters import load_fixture
 from medmlx_core import maisi
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
+from medmlx_core.volumes import read_volume, write_volume
 from real_mask import real_liver_mask
 from scipy.ndimage import binary_fill_holes
 
 from mlx_generate_ctmr import from_mask, maisi_mlx_weights, medmlx
 from mlx_generate_ctmr._arrays import FloatArray, HostArray
-from mlx_generate_ctmr._nifti import nib
 from mlx_generate_ctmr._records import Catalog, TensorSpec
 
 if TYPE_CHECKING:
@@ -148,7 +148,7 @@ def test_rejected_mask_shape_leaves_no_outputs(tiny_ct: Path, tmp_path: Path) ->
     """A valid MAISI grid that generation does not support writes nothing that blocks a rerun."""
     label = np.tile(real_liver_mask(), (1, 1, 8))
     mask = tmp_path / "mask.nii.gz"
-    nib.save(nib.Nifti1Image(label, np.diag((1.5, 1.5, 1.5, 1.0))), mask)
+    write_volume(mask, label, np.diag((1.5, 1.5, 1.5, 1.0)), dtype=np.int16)
     output = tmp_path / "out"
     with pytest.raises(InvalidInputError, match="not production-proven"):
         medmlx.run(
@@ -169,7 +169,7 @@ def test_from_mask_end_to_end_on_metal(tiny_ct: Path, tmp_path: Path, metal: Mlx
     affine = np.diag((1.5, 1.5, 1.5, 1.0))
     affine[:3, 3] = (-12.0, -12.0, 30.0)
     mask = tmp_path / "mask.nii.gz"
-    nib.save(nib.Nifti1Image(label, affine), mask)
+    write_volume(mask, label, affine, dtype=np.int16)
     first, second = (
         medmlx.run(
             model="mlx-generate-ctmr-ct",
@@ -181,18 +181,18 @@ def test_from_mask_end_to_end_on_metal(tiny_ct: Path, tmp_path: Path, metal: Mlx
         )
         for name in ("a", "b")
     )
-    ct = nib.load(first["outputs"]["image"])
-    data = cast(FloatArray, np.asanyarray(ct.dataobj))
-    assert ct.shape == (16, 16, 16) and data.dtype == np.float32
+    ct = read_volume(first["outputs"]["image"], role="ct", dtype=None)
+    data = cast(FloatArray, ct.data)
+    assert data.shape == (16, 16, 16) and data.dtype == np.float32
     np.testing.assert_array_equal(ct.affine, affine)
-    assert ct.header.get_xyzt_units() == ("mm", "unknown")
+    assert int(ct.header["xyzt_units"]) == 2
     assert np.isfinite(data).all() and data.min() >= -1000.0 and data.max() <= 1000.0
-    written = nib.load(first["outputs"]["target_mask"])
+    written = read_volume(first["outputs"]["target_mask"], role="target_mask", dtype=None)
     expected = label.copy()
     for z in range(expected.shape[2]):
         support = expected[:, :, z] != 0
         expected[:, :, z][binary_fill_holes(support) & ~support] = 200
-    np.testing.assert_array_equal(np.asanyarray(written.dataobj), expected)
+    np.testing.assert_array_equal(written.data, expected)
     _, artifacts = validate_outputs(cast("dict[str, object]", first))
     assert set(artifacts) == set(first["outputs"])
     assert artifacts["image"].get("units") == "HU"
@@ -205,5 +205,5 @@ def test_from_mask_end_to_end_on_metal(tiny_ct: Path, tmp_path: Path, metal: Mlx
         expected_space = "not_applicable" if item["kind"] == "report" else "image_physical"
         assert item["coordinate_space"] == expected_space
         assert item.get("grid_of") is None
-    repeat = np.asanyarray(nib.load(second["outputs"]["image"]).dataobj)
+    repeat = read_volume(second["outputs"]["image"], role="repeat", dtype=None).data
     np.testing.assert_array_equal(data, repeat, err_msg="the same seed must reproduce the same CT")

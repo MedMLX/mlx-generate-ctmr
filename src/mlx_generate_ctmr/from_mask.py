@@ -55,6 +55,7 @@ from mlx_generate_ctmr.rflow import (
     set_timesteps_rflow,
 )
 from mlx_generate_ctmr.unet import denoise_unet_ncdhw
+from mlx_generate_ctmr.unet_common import int_sequence
 
 _VALID_LABELS = frozenset(item.value for item in MAISI_LABELS)
 IDENTITY_AFFINE = np.eye(4, dtype=np.float64)
@@ -308,10 +309,10 @@ def _ct_velocity(
     mx: MlxRuntime,
 ) -> Callable[[Array, float], Array]:
     """Return the ControlNet-conditioned UNet velocity for one from-mask generation."""
+    from mlx_generate_ctmr.precision import unet_arithmetic
 
-    def velocity(state: Array, timestep: float) -> Array:
-        """Predict one CT diffusion velocity for the current timestep."""
-        t = mx.array([float(timestep)], dtype=mx.float32)
+    def _step(state: Array, t: Array) -> Array:
+        """Compute one compiled ControlNet + UNet step."""
         down, mid = controlnet_residuals_ncdhw(
             state,
             t,
@@ -334,6 +335,25 @@ def _ct_velocity(
             mid_block_additional_residual=mid,
         )
         return predicted
+
+    # source-fp32 validates timesteps with .item(), which cannot run inside mx.compile,
+    # and multi-slab NAX convs call mx.eval across depth chunks.
+    can_compile = unet_arithmetic() is fast_fp32 and fast_fp32.unet_fits_single_slab(
+        batch=int(conditioning_embedding.shape[0]),
+        spatial=(
+            int(conditioning_embedding.shape[2]),
+            int(conditioning_embedding.shape[3]),
+            int(conditioning_embedding.shape[4]),
+        ),
+        in_channels=int(unet_constructor["in_channels"]),
+        channels=int_sequence(unet_constructor["num_channels"], name="num_channels"),
+    )
+    compiled_step = mx.compile(_step) if can_compile else _step
+
+    def velocity(state: Array, timestep: float) -> Array:
+        """Predict one CT diffusion velocity for the current timestep."""
+        t = mx.array([float(timestep)], dtype=mx.float32)
+        return compiled_step(state, t)
 
     return velocity
 

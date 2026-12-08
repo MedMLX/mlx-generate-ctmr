@@ -4,8 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
-
-from mlx_generate_ctmr._nifti import nib
+from medmlx_core.volumes import read_volume
 
 
 def ct_qc_case(case: str) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int16]]:
@@ -17,17 +16,18 @@ def ct_qc_case(case: str) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int16
     """
     root = Path.home() / ".cache/medmlx/test-data"
     ct, liver, tumor = [
-        nib.load(root / f"hcc_063_{name}.nii.gz") for name in ("ct", "liver", "tumor")
+        read_volume(root / f"hcc_063_{name}.nii.gz", role=name, dtype=None)
+        for name in ("ct", "liver", "tumor")
     ]
     if any(
-        image.shape != ct.shape or not np.allclose(image.affine, ct.affine)
+        image.data.shape != ct.data.shape or not np.allclose(image.affine, ct.affine)
         for image in (liver, tumor)
     ):
         raise ValueError("HCC-TACE CT and mask grids must match")
     crop = (slice(100, 148), slice(210, 258), slice(45, 93))
-    image = np.asarray(ct.dataobj, dtype=np.float64)[crop].copy()
-    liver_mask = np.asarray(liver.dataobj, dtype=np.int16)[crop] > 0
-    tumor_mask = np.asarray(tumor.dataobj, dtype=np.int16)[crop] > 0
+    image = np.asarray(ct.data, dtype=np.float64)[crop].copy()
+    liver_mask = np.asarray(liver.data, dtype=np.int16)[crop] > 0
+    tumor_mask = np.asarray(tumor.data, dtype=np.int16)[crop] > 0
     labels = np.zeros(image.shape, dtype=np.int16)
     labels[liver_mask] = 1
     labels[tumor_mask] = 26

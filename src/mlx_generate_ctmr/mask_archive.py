@@ -12,9 +12,10 @@ from typing import cast
 
 import numpy as np
 from medmlx_core.maisi import maisi_label
+from medmlx_core.transforms import orient
+from medmlx_core.volumes import read_volume
 
 from mlx_generate_ctmr._arrays import Float64Array, HostArray, IntArray
-from mlx_generate_ctmr._nifti import nib
 from mlx_generate_ctmr.mask_condition import normalize_body_region_indices
 
 
@@ -204,13 +205,13 @@ def select_archive_mask(
         random.Random(seed).shuffle(ranked)
     surviving: list[tuple[MaskCandidate, IntArray, Float64Array]] = []
     for candidate in ranked:
-        source = nib.load(str(candidate.path))
-        if tuple(source.shape) != candidate.geometry.shape or not np.allclose(
-            source.header.get_zooms()[:3], candidate.geometry.spacing, rtol=1e-4, atol=1e-4
+        source = read_volume(candidate.path, role="archive mask", dtype=None)
+        if source.data.shape != candidate.geometry.shape or not np.allclose(
+            source.zooms, candidate.geometry.spacing, rtol=1e-4, atol=1e-4
         ):
             raise ValueError(f"archive geometry metadata differs from mask: {candidate.path}")
-        image = nib.as_closest_canonical(source)
-        data = np.asanyarray(image.dataobj)
+        oriented, affine = orient(source.data[None], source.affine, "RAS")
+        data = oriented[0]
         if data.ndim != 3 or not np.isfinite(data).all() or not np.array_equal(data, np.rint(data)):
             raise ValueError(
                 f"archive mask must contain 3D finite categorical labels: {candidate.path}"
@@ -218,7 +219,7 @@ def select_archive_mask(
         for value in np.unique(data):
             maisi_label(int(value))
         labels = np.asarray(data, dtype=np.int16)
-        resampled, affine = resample_mask_geometry(labels, np.asarray(image.affine), target=target)
+        resampled, affine = resample_mask_geometry(labels, affine, target=target)
         if required.issubset(int(v) for v in np.unique(resampled)):
             surviving.append((candidate, resampled, affine))
         if len(surviving) >= (1 if exact else 5):

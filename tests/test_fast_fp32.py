@@ -72,10 +72,11 @@ def test_nax_conv_matches_float64(
     metal: MlxRuntime, shape: tuple[int, ...], out_channels: int, stride: int
 ) -> None:
     """Compare accelerator convolution variants with float64 reference results."""
-    from mlx_generate_ctmr import fast_fp32
-    from mlx_generate_ctmr._nax_conv import nax_available
+    from medmlx_core.nax_conv import nax_available
 
-    if not nax_available(metal):
+    from mlx_generate_ctmr import fast_fp32
+
+    if not nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
         pytest.skip("NAX convolution needs an M5-class GPU")
     rng = np.random.default_rng(3)
     x = rng.standard_normal(shape).astype(np.float32)
@@ -131,11 +132,12 @@ def test_fused_norm_conv_matches_float64(metal: MlxRuntime, upsample: bool) -> N
 
 def test_trilinear_conv_matches_materialized_upsampling(metal: MlxRuntime) -> None:
     """The fused VAE upsampling convolution equals the materialized sequence bitwise."""
+    from medmlx_core.nax_conv import nax_available
+
     from mlx_generate_ctmr import fast_fp32
-    from mlx_generate_ctmr._nax_conv import nax_available
     from mlx_generate_ctmr.source_vae import upsample_trilinear_ncdhw
 
-    if not nax_available(metal):
+    if not nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
         pytest.skip("NAX convolution needs an M5-class GPU")
     rng = np.random.default_rng(7)
     # Odd, unequal axes exercise the clamped upper neighbors on every axis.
@@ -172,9 +174,7 @@ def test_depth_slabs_match_whole_volume(
     from medmlx_core import nax_conv as medmlx_nax_conv
     from medmlx_core.group_norm import group_norm_affine
 
-    from mlx_generate_ctmr import _nax_conv
-
-    if not _nax_conv.nax_available(metal):
+    if not medmlx_nax_conv.nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
         pytest.skip("NAX convolution needs an M5-class GPU")
     rng = np.random.default_rng(11)
     x = metal.array((3 * rng.standard_normal(shape) + 1).astype(np.float32))
@@ -185,7 +185,7 @@ def test_depth_slabs_match_whole_volume(
         )
     )
     b = metal.array(rng.standard_normal(out_channels).astype(np.float32))
-    packed = _nax_conv.pack_weight(w, metal)
+    packed = medmlx_nax_conv.pack_weight(w, metal, layout="ncdhw")
     out_spatial = tuple((2 if trilinear else 1) * n for n in shape[2:])
     affine = None
     residual = None
@@ -199,10 +199,11 @@ def test_depth_slabs_match_whole_volume(
 
     def run() -> NDArray[np.float32]:
         """Convolve with the current slab budget."""
-        y = _nax_conv.nax_conv3d(
+        y = medmlx_nax_conv.nax_conv3d(
             x,
             packed,
             b,
+            layout="ncdhw",
             affine=affine,
             silu=fused,
             trilinear=trilinear,
@@ -224,10 +225,11 @@ def test_vae_residual_slabs_preserve_full_volume(
     metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch, channels: int
 ) -> None:
     """Keep both global norms, interior halos and the short final slab bit-identical."""
-    from mlx_generate_ctmr import fast_fp32
-    from mlx_generate_ctmr._nax_conv import nax_available
+    from medmlx_core.nax_conv import nax_available
 
-    if not nax_available(metal):
+    from mlx_generate_ctmr import fast_fp32
+
+    if not nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
         pytest.skip("requires NAX")
     rng = np.random.default_rng(19)
 
@@ -249,3 +251,22 @@ def test_vae_residual_slabs_preserve_full_volume(
     reference = result()
     monkeypatch.setattr(fast_fp32, "_VAE_SLAB_THRESHOLD", 0)
     np.testing.assert_array_equal(result(), reference)
+
+
+def test_unet_fits_single_slab_and_disable_env_attention(
+    metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Detect multi-slab UNet geometries and propagate _NAX_DISABLE_ENV to flash attention."""
+    from medmlx_core.flash_attention import flash_eligible
+
+    from mlx_generate_ctmr import fast_fp32
+
+    assert fast_fp32.unet_fits_single_slab(
+        batch=2, spatial=(64, 64, 64), in_channels=4, channels=(64, 128, 256, 512)
+    )
+    assert not fast_fp32.unet_fits_single_slab(
+        batch=2, spatial=(128, 128, 128), in_channels=4, channels=(64, 128, 256, 512)
+    )
+    monkeypatch.setenv("MLX_GENERATE_NAX_CONV", "0")
+    q = metal.zeros((1, 16, 32), dtype=metal.float32)
+    assert not flash_eligible(q, q, 1, metal, disable_env="MLX_GENERATE_NAX_CONV")

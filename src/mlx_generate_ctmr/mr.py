@@ -17,14 +17,16 @@ from medmlx_core.errors import InvalidInputError
 from medmlx_core.layout import require_ncdhw
 from numpy.typing import NDArray
 
+from mlx_generate_ctmr import fast_fp32
 from mlx_generate_ctmr.decode import sliding_window_decode_ncdhw
 from mlx_generate_ctmr.maisi_mlx_from_mask import (
     PRODUCTION_UNET_CONSTRUCTOR,
     PRODUCTION_VAE_CONSTRUCTOR,
 )
-from mlx_generate_ctmr.precision import vae_arithmetic
+from mlx_generate_ctmr.precision import unet_arithmetic, vae_arithmetic
 from mlx_generate_ctmr.rflow import set_timesteps_rflow, step_rflow
 from mlx_generate_ctmr.unet import denoise_unet_ncdhw
+from mlx_generate_ctmr.unet_common import int_sequence
 
 DECODE_ROI = (80, 80, 80)
 DECODE_OVERLAP = 0.4
@@ -101,9 +103,10 @@ def sample_mr_latent_ncdhw(
     )
     next_timesteps = np.concatenate((timesteps[1:], np.zeros(1, dtype=np.float32)))
     hidden = latent.astype(mx.float32)
-    for timestep, next_timestep in zip(timesteps.tolist(), next_timesteps.tolist(), strict=True):
-        batch = mx.concatenate([hidden, hidden], axis=0)
-        times = mx.full((2,), float(timestep), dtype=mx.float32)
+
+    def _cfg_step(state: Array, times: Array) -> Array:
+        """Run doubled-batch CFG UNet evaluation and combine predictions."""
+        batch = mx.concatenate([state, state], axis=0)
         _, predictions = denoise_unet_ncdhw(
             batch,
             times,
@@ -114,7 +117,18 @@ def sample_mr_latent_ncdhw(
             mx=mx,
         )
         conditioned, unconditioned = mx.split(predictions, 2, axis=0)
-        velocity = unconditioned + guidance_scale * (conditioned - unconditioned)
+        return unconditioned + guidance_scale * (conditioned - unconditioned)
+
+    can_compile = unet_arithmetic() is fast_fp32 and fast_fp32.unet_fits_single_slab(
+        batch=2,
+        spatial=(int(latent.shape[2]), int(latent.shape[3]), int(latent.shape[4])),
+        in_channels=int(constructor["in_channels"]),
+        channels=int_sequence(constructor["num_channels"], name="num_channels"),
+    )
+    step_fn = mx.compile(_cfg_step) if can_compile else _cfg_step
+    for timestep, next_timestep in zip(timesteps.tolist(), next_timesteps.tolist(), strict=True):
+        times = mx.full((2,), float(timestep), dtype=mx.float32)
+        velocity = step_fn(hidden, times)
         hidden, _, _ = step_rflow(hidden, velocity, float(timestep), float(next_timestep))
         # Materialize each completed step so the lazy graph does not retain the whole trajectory.
         mx.eval(hidden)

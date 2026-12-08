@@ -142,6 +142,20 @@ wheels = [
 ]
 
 [[package]]
+name = "hypothesis"
+version = "6.170.34"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "sortedcontainers" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/fa/71/e743b072655d7b92feee0312ab4e000510e68f12b18c931727767998d08b/hypothesis-6.170.34.tar.gz", hash = "sha256:8180a800a56ee6173c5e436ac7812753ff9c29a6a13636459ca69f1633973302", size = 524556, upload-time = "2026-12-08T17:37:33.115Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/72/17/9b8a29b2a8f1ab1d67d4a5c3ac9a607c1aead20e04c2f16eefdda3b33171/hypothesis-6.170.34-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:05390033524b4640b616c28a58430555a227cff40c1cdc3471dac9f8a20d3e58", size = 799656, upload-time = "2026-12-08T17:36:22.529Z" },
+    { url = "https://files.pythonhosted.org/packages/91/f6/5b53e618b5b1440597d2ef3c18020750bea1d5e131444dd58451fe7d05bc/hypothesis-6.170.34-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:8489fbe30502ceb17b2bf366a418179aa423426c4569d27e95ac11ebb7205bf0", size = 798416, upload-time = "2026-12-08T17:37:32.015Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/68/0375f8c6b45d143e7afea6e6d486f3c5300dc7815e8175baebef40067761/hypothesis-6.170.34-cp315-abi3.abi3t-macosx_11_0_arm64.whl", hash = "sha256:2719da24dbb287214eb71e8229db22eb8f42fbe25867bd4bd1ebe0a2ec2c6c67", size = 796233, upload-time = "2026-12-08T17:36:32.544Z" },
+]
+
+[[package]]
 name = "idna"
 version = "3.20"
 source = { registry = "https://pypi.org/simple" }
@@ -184,23 +198,43 @@ wheels = [
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.2"
-source = { registry = "https://pypi.org/simple" }
+version = "0.3.6"
+source = { editable = "../medmlx/packages/core" }
 dependencies = [
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mlx" },
     { name = "numpy" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/00/dd/b9aedeab4680324066d7a73f169182bdec0aab420b7f111808dbc4d4493d/medmlx_core-0.3.2.tar.gz", hash = "sha256:df809918a843eed915f4a505f1f779aa94e892f09439cff9d06ab49baee8a0b8", size = 104586, upload-time = "2026-11-23T11:34:04.636Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/8a/3a29849517e4077f5ceb477b414abb8c50a7f97463c6f65ec35daa000601/medmlx_core-0.3.2-py3-none-any.whl", hash = "sha256:dbc9b47baf25a3cbbffa06fd2efe114f1c7815a9e72fa95ae3f3ec0ac20ad976", size = 124029, upload-time = "2026-11-23T11:34:03.783Z" },
+    { name = "packaging" },
 ]
 
 [package.optional-dependencies]
 nifti = [
     { name = "nibabel" },
 ]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.23,<1" },
+    { name = "huggingface-hub", specifier = ">=0.34,<2" },
+    { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.140,<7" },
+    { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.4,<0.33" },
+    { name = "monai", marker = "extra == 'dev'", specifier = "==1.6.1" },
+    { name = "nibabel", marker = "extra == 'dev'", specifier = ">=5.4.2,<6" },
+    { name = "nibabel", marker = "extra == 'nifti'", specifier = ">=5.4.2,<6" },
+    { name = "numpy", specifier = ">=2.0,<3" },
+    { name = "numpy", marker = "extra == 'dev'", specifier = ">=2.2,<3" },
+    { name = "packaging", specifier = ">=24" },
+    { name = "pillow", marker = "extra == 'dev'", specifier = ">=13,<14" },
+    { name = "pyright", marker = "extra == 'dev'", specifier = "==1.1.414" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.4,<10" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13,<1" },
+    { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.14,<2" },
+    { name = "scipy", marker = "extra == 'postprocess'", specifier = ">=1.14,<2" },
+    { name = "torch", marker = "extra == 'conversion'", specifier = ">=2.6,<3" },
+    { name = "torch", marker = "extra == 'dev'", specifier = "==2.14.1" },
+]
+provides-extras = ["conversion", "nifti", "postprocess", "dev"]
 
 [[package]]
 name = "mlx"
@@ -236,6 +270,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "einops" },
+    { name = "hypothesis" },
     { name = "monai" },
     { name = "pyright" },
     { name = "pytest" },
@@ -246,7 +281,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.2,<0.4" },
+    { name = "medmlx-core", extras = ["nifti"], editable = "../medmlx/packages/core" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.5" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "numpy", specifier = ">=2.0,<3" },
@@ -257,6 +292,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "einops", specifier = ">=0.7,<0.9" },
+    { name = "hypothesis", specifier = ">=6.140,<7" },
     { name = "monai", specifier = "==1.6.1" },
     { name = "pyright", specifier = "==1.1.414" },
     { name = "pytest", specifier = ">=8.4,<10" },
@@ -480,6 +516,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/70/b3/c19426f783614d625699a4b247faf628ea9ab1db228674491767b417f9e1/setuptools-84.2.1.tar.gz", hash = "sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc", size = 1230289, upload-time = "2026-10-20T19:01:37.742Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl", hash = "sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", size = 876263, upload-time = "2026-10-20T19:01:35.678Z" },
+]
+
+[[package]]
+name = "sortedcontainers"
+version = "2.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/c4/ba2f8066cceb6f23394729afe52f3bf7adec04bf9ed2c820b39e19299111/sortedcontainers-2.4.0.tar.gz", hash = "sha256:25caa5a06cc30b6b83d11423433f65d1f9d76c4c6a0c90e3379eaa43b9bfdb88", size = 30594, upload-time = "2021-05-16T22:03:42.897Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/32/46/9cb0e58b2deb7f82b84065f37f3bffeb12413f947f9388e4cac22c4621ce/sortedcontainers-2.4.0-py2.py3-none-any.whl", hash = "sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0", size = 29575, upload-time = "2021-05-16T22:03:41.177Z" },
 ]
 
 [[package]]

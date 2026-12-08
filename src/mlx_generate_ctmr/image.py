@@ -23,13 +23,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from mlx_generate_ctmr import fast_fp32
 from mlx_generate_ctmr.condition import SPACING_SCALE, modality_class_labels
 from mlx_generate_ctmr.configurations import Configuration, ModelConfiguration, get_configuration
 from mlx_generate_ctmr.decode import Z_SCALE, sliding_window_decode_ncdhw
 from mlx_generate_ctmr.from_mask import require_scale_factor
-from mlx_generate_ctmr.precision import vae_arithmetic
+from mlx_generate_ctmr.precision import unet_arithmetic, vae_arithmetic
 from mlx_generate_ctmr.rflow import init_latent_ncdhw, sample_rflow, set_timesteps_rflow
 from mlx_generate_ctmr.unet import denoise_unet_ncdhw
+from mlx_generate_ctmr.unet_common import int_sequence
 
 IMAGE_ROI = (80, 80, 80)
 IMAGE_OVERLAP = 0.4
@@ -279,19 +281,73 @@ def sample_image_latent_ncdhw(
         input_img_size_numel=math.prod(hidden.shape[2:]),
     )
 
-    def velocity(state: Array, timestep: float) -> Array:
-        """Compute guided image diffusion velocity for one timestep."""
-        return guided_velocity(
+    batch = int(hidden.shape[0])
+    step_batch = batch if guidance == 0.0 or guidance_execution == "sequential" else 2 * batch
+    use_compile = unet_arithmetic() is fast_fp32 and fast_fp32.unet_fits_single_slab(
+        batch=step_batch,
+        spatial=(int(hidden.shape[2]), int(hidden.shape[3]), int(hidden.shape[4])),
+        in_channels=int(unet_constructor["in_channels"]),
+        channels=int_sequence(unet_constructor["num_channels"], name="num_channels"),
+    )
+
+    def _single_pass(state: Array, t: Array, cls: Array) -> Array:
+        return denoise_unet_ncdhw(
             state,
-            timestep,
-            class_labels=classes,
-            spacing=spacing,
-            weights=unet_weights,
+            t,
+            cls,
+            spacing,
+            unet_weights,
             constructor=unet_constructor,
             mx=mx,
-            guidance_scale=guidance,
-            guidance_execution=guidance_execution,
+        )[1]
+
+    def _batched_guided(state: Array, t: Array) -> Array:
+        t_pair = mx.concatenate([t, t])
+        cls_pair = mx.concatenate([classes, mx.zeros_like(classes)])
+        sp_pair = mx.concatenate([spacing, spacing])
+        _, out = denoise_unet_ncdhw(
+            mx.concatenate([state, state]),
+            t_pair,
+            cls_pair,
+            sp_pair,
+            unet_weights,
+            constructor=unet_constructor,
+            mx=mx,
         )
+        conditional, unconditional = out[:batch], out[batch:]
+        return unconditional + guidance * (conditional - unconditional)
+
+    if guidance == 0.0:
+        def _unguided(state: Array, t: Array) -> Array:
+            return _single_pass(state, t, classes)
+
+        step_fn = mx.compile(_unguided) if use_compile else _unguided
+
+        def velocity(state: Array, timestep: float) -> Array:
+            """Compute unguided image diffusion velocity for one timestep."""
+            t = mx.full((batch,), float(timestep), dtype=mx.float32)
+            return step_fn(state, t)
+
+    elif guidance_execution == "sequential":
+        pass_fn = mx.compile(_single_pass) if use_compile else _single_pass
+        uncond_classes = mx.zeros_like(classes)
+
+        def velocity(state: Array, timestep: float) -> Array:
+            """Compute sequential guided image diffusion velocity for one timestep."""
+            t = mx.full((batch,), float(timestep), dtype=mx.float32)
+            conditional = pass_fn(state, t, classes)
+            mx.eval(conditional)
+            unconditional = pass_fn(state, t, uncond_classes)
+            mx.eval(unconditional)
+            return unconditional + guidance * (conditional - unconditional)
+
+    else:
+        step_fn = mx.compile(_batched_guided) if use_compile else _batched_guided
+
+        def velocity(state: Array, timestep: float) -> Array:
+            """Compute batched guided image diffusion velocity for one timestep."""
+            t = mx.full((batch,), float(timestep), dtype=mx.float32)
+            return step_fn(state, t)
 
     started = time.perf_counter()
     final = sample_rflow(hidden, velocity, timesteps, mx=mx)

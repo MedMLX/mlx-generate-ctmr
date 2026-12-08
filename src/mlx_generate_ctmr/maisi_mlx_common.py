@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable, Mapping, Sequence
+from importlib.resources.abc import Traversable
 from typing import Final, cast
 
 from medmlx_core.errors import InvalidInputError
 
-from mlx_generate_ctmr._records import SourcePins
+from mlx_generate_ctmr._records import Catalog, SourcePins
 from mlx_generate_ctmr.configurations import Configuration, get_configuration
 
 LAYOUT_CONV3D_W: Final = "maisi.layout.conv3d_w"
@@ -55,6 +57,65 @@ def source_pins(configuration: str = "ct") -> SourcePins:
             item.network: item.to_payload() for item in config.checkpoints
         }
     return source
+
+
+def load_catalog_json(resource: Traversable, *, error_message: str) -> Catalog:
+    """Read and parse a JSON weight catalog resource into a dictionary."""
+    payload: object = json.loads(resource.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise InvalidInputError(error_message)
+    return cast(Catalog, payload)
+
+
+def classify_torch_layout(
+    name: str,
+    torch_shape: Sequence[int],
+    *,
+    conv_transpose_names: frozenset[str] = frozenset(),
+    conv_transpose_layout: str = "",
+) -> str:
+    """Return the inventory layout for one Torch parameter."""
+    rank = len(torch_shape)
+    if rank == 5 and conv_transpose_layout and name in conv_transpose_names:
+        return conv_transpose_layout
+    if rank == 5 and name.endswith(".weight"):
+        return LAYOUT_CONV3D_W
+    if not conv_transpose_layout and name == "class_embedding.weight" and rank == 2:
+        return LAYOUT_EMBED_W
+    if rank == 2 and name.endswith(".weight"):
+        return LAYOUT_LINEAR_W
+    if rank == 1 and name.endswith(".weight"):
+        return LAYOUT_GN_AFFINE
+    if rank == 1 and name.endswith(".bias"):
+        return LAYOUT_VECTOR
+    raise InvalidInputError(
+        f"cannot classify parameter {name!r} with torch shape {list(torch_shape)}"
+    )
+
+
+def mlx_shape_for(
+    layout: str,
+    torch_shape: Sequence[int],
+    *,
+    conv_transpose_layout: str | None = None,
+) -> tuple[int, ...]:
+    """Return the destination shape after the named layout remap."""
+    allowed = IDENTITY_WEIGHT_LAYOUTS | {LAYOUT_CONV3D_W}
+    if conv_transpose_layout is not None:
+        allowed = allowed | {conv_transpose_layout}
+    if layout not in allowed:
+        raise InvalidInputError(f"unknown MAISI MLX layout {layout!r}")
+    if layout == LAYOUT_CONV3D_W:
+        if len(torch_shape) != 5:
+            raise InvalidInputError(f"{layout} requires rank-5 [O,I,K]; got {list(torch_shape)}")
+        out_c, in_c, k_d, k_h, k_w = (int(dim) for dim in torch_shape)
+        return (out_c, k_d, k_h, k_w, in_c)
+    if conv_transpose_layout is not None and layout == conv_transpose_layout:
+        if len(torch_shape) != 5:
+            raise InvalidInputError(f"{layout} requires rank-5 [I,O,K]; got {list(torch_shape)}")
+        in_c, out_c, k_d, k_h, k_w = (int(dim) for dim in torch_shape)
+        return (out_c, k_d, k_h, k_w, in_c)
+    return tuple(int(dim) for dim in torch_shape)
 
 
 def parameter_count_of(shape: Sequence[int]) -> int:

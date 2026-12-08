@@ -16,12 +16,12 @@ from _native_fixture import write_native
 from fixture_parameters import load_fixture
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
+from medmlx_core.volumes import read_volume
 from numerical import assert_mr_intensity_parity
 from safetensors.numpy import load_file, save_file
 
 from mlx_generate_ctmr import condition, image, image_runner, medmlx, rflow, weights
 from mlx_generate_ctmr._arrays import NumericArray, RealArray, as_numpy
-from mlx_generate_ctmr._nifti import nib
 from mlx_generate_ctmr._records import Catalog, NetworkInventory, TensorSpec
 from mlx_generate_ctmr.configurations import Configuration, get_configuration
 from mlx_generate_ctmr.maisi_mlx_common import PINNED_MONAI_REVISION, PINNED_NV_GENERATE_REVISION
@@ -290,15 +290,15 @@ def test_seeded_public_runner_on_metal(
         guidance_execution=guidance_execution,
         seed=meta["seed"],
     )
-    volume = nib.load(result["outputs"]["image"])
+    volume = read_volume(result["outputs"]["image"], role="mr", dtype=None)
     _, artifacts = validate_outputs(cast("dict[str, object]", result))
     assert set(artifacts) == {"image"}
     assert artifacts["image"]["kind"] == "synthetic_image"
     assert artifacts["image"]["coordinate_space"] == "image_physical"
-    stored = cast(NumericArray, np.asanyarray(volume.dataobj))
+    stored = cast(NumericArray, volume.data)
     assert_mr_intensity_parity(stored[None, None], payload["output.decoded"])
     np.testing.assert_allclose(volume.affine, np.diag((*spacing, 1)))
-    assert volume.header.get_xyzt_units() == ("mm", "unknown")
+    assert int(volume.header["xyzt_units"]) == 2
     assert result["details"]["modality"] == meta["modality"]
     assert result["details"]["guidance_execution"] == guidance_execution
 

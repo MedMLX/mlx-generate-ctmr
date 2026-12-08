@@ -11,10 +11,13 @@ if TYPE_CHECKING:
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 
+import numpy as np
 from medmlx_core import ops
 from medmlx_core.layout import require_ncdhw
 
+from mlx_generate_ctmr import fast_fp32
 from mlx_generate_ctmr.maisi_mlx_weights import MASK_AUTOENCODER_SCALE_FACTOR
 from mlx_generate_ctmr.vae import decode_vae_ncdhw
 
@@ -25,7 +28,6 @@ DEFAULT_OVERLAP = 0.6666
 DEFAULT_SIGMA_SCALE = 0.125
 DEFAULT_MODE = "gaussian"
 Z_SCALE = 4
-_GAUSSIAN_FLOOR = 1e-3
 
 
 def scan_interval(
@@ -59,20 +61,12 @@ def gaussian_importance_ncdhw(
     windows = _check_roi(roi)
     if float(sigma_scale) <= 0.0:
         raise ValueError(f"sigma_scale must be > 0; got {sigma_scale}")
-    axes: list[Array] = []
-    for length in windows:
-        half = (length - 1) / 2.0
-        x = mx.arange(-half, half + 1.0, dtype=mx.float32)
-        sigma = float(sigma_scale) * float(length)
-        weight = mx.exp((x * x) / (-2.0 * sigma * sigma))
-        axes.append(weight)
-    depth, height, width = axes
-    importance = (
-        mx.reshape(depth, (1, 1, windows[0], 1, 1))
-        * mx.reshape(height, (1, 1, 1, windows[1], 1))
-        * mx.reshape(width, (1, 1, 1, 1, windows[2]))
+    from medmlx_core.sliding_window import compute_importance_map
+
+    importance = compute_importance_map(
+        windows, mode="gaussian", sigma_scale=float(sigma_scale), dtype=np.float32
     )
-    return mx.maximum(importance, mx.array(_GAUSSIAN_FLOOR, dtype=mx.float32))
+    return mx.array(importance[None, None], dtype=mx.float32)
 
 
 def sliding_window_ncdhw(
@@ -198,15 +192,18 @@ def sliding_window_decode_ncdhw(
         )
         return decoded
 
+    # fast_fp32 runs internal mx.eval boundaries to cap full-res memory; pure ops/source_vae do not.
+    decode_fn = _decode_window if arithmetic is fast_fp32 else mx.compile(_decode_window)
+
     spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
     if _prod(spatial) <= _prod(roi_size):
-        decoded = _decode_window(scaled)
+        decoded = decode_fn(scaled)
         mx.eval(decoded)
         return decoded
     adjusted = tuple(min(window, size) for window, size in zip(roi_size, spatial, strict=True))
     return sliding_window_ncdhw(
         scaled,
-        _decode_window,
+        decode_fn,
         mx=mx,
         roi=adjusted,
         overlap=overlap,
@@ -214,6 +211,18 @@ def sliding_window_decode_ncdhw(
         mode=mode,
         z_scale=Z_SCALE,
     )
+
+
+@lru_cache(maxsize=2)
+def _compiled_to_hu(mx: MlxRuntime) -> Callable[[Array, Array], Array]:
+    """Compile the Hounsfield-unit clip, rescale, and background mask."""
+
+    def _hu(image: Array, label: Array) -> Array:
+        clipped = mx.clip(image, 0.0, 1.0)
+        hu = clipped * 2000.0 - 1000.0
+        return mx.where(label == 0, mx.array(-1000.0, dtype=mx.float32), hu)
+
+    return mx.compile(_hu)
 
 
 def to_hu_ncdhw(image: Array, label: Array, mx: MlxRuntime) -> Array:
@@ -225,9 +234,7 @@ def to_hu_ncdhw(image: Array, label: Array, mx: MlxRuntime) -> Array:
     """
 
     require_ncdhw(image, name="hu image")
-    clipped = mx.clip(image, 0.0, 1.0)
-    hu = clipped * 2000.0 - 1000.0
-    return mx.where(label == 0, mx.array(-1000.0, dtype=mx.float32), hu)
+    return _compiled_to_hu(mx)(image, label)
 
 
 def _maybe_scale_latent(latent: Array, scale_factor: float | None, mx: MlxRuntime) -> Array:

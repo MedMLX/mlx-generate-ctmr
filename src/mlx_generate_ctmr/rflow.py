@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -40,6 +41,12 @@ def timestep_transform_rflow(
         raise ValueError(f"spatial_dim must be >= 1; got {spatial_dim}")
     if input_img_size_numel < 1 or base_img_size_numel < 1:
         raise ValueError("image size numel must be positive")
+    if num_train_timesteps < 1:
+        raise ValueError(f"num_train_timesteps must be >= 1; got {num_train_timesteps}")
+    if not math.isfinite(float(scale)) or float(scale) <= 0.0:
+        raise ValueError(f"scale must be finite and positive; got {scale}")
+    if not math.isfinite(float(t)) or float(t) < 0.0:
+        raise ValueError(f"t must be finite and non-negative; got {t}")
     unit = float(t) / float(num_train_timesteps)
     ratio = (float(input_img_size_numel) / float(base_img_size_numel)) ** (
         1.0 / float(spatial_dim)
@@ -76,6 +83,8 @@ def set_timesteps_rflow(
         raise ValueError("rflow-ct dest requires use_timestep_transform=true")
     if spatial_dim != 3:
         raise ValueError("rflow-ct dest is 3D")
+    if num_train_timesteps < 1:
+        raise ValueError(f"num_train_timesteps must be >= 1; got {num_train_timesteps}")
     if num_inference_steps < 1 or num_inference_steps > num_train_timesteps:
         raise ValueError(
             f"num_inference_steps {num_inference_steps} must be in 1..{num_train_timesteps}"
@@ -97,7 +106,35 @@ def set_timesteps_rflow(
         )
     timesteps = np.asarray(steps, dtype=np.float16).astype(np.float32)
     next_timesteps = np.concatenate([timesteps[1:], np.zeros((1,), dtype=np.float32)])
+    _validate_schedule_timesteps(
+        timesteps, next_timesteps, num_train_timesteps=num_train_timesteps
+    )
     return timesteps, next_timesteps
+
+
+def _validate_schedule_timesteps(
+    timesteps: FloatArray,
+    next_timesteps: FloatArray,
+    *,
+    num_train_timesteps: int,
+) -> None:
+    """Validate that an rflow schedule is finite, non-negative, monotone, and yields dt >= 0."""
+    if num_train_timesteps < 1:
+        raise ValueError(f"num_train_timesteps must be >= 1; got {num_train_timesteps}")
+    if timesteps.ndim != 1 or timesteps.size < 1:
+        raise ValueError("timesteps must be a 1-D schedule")
+    if not np.isfinite(timesteps).all() or not np.isfinite(next_timesteps).all():
+        raise ValueError("rflow timesteps must be finite")
+    if np.any(timesteps < 0.0) or np.any(next_timesteps < 0.0):
+        raise ValueError("rflow timesteps must be non-negative")
+    if np.any(timesteps[:-1] < timesteps[1:]):
+        raise ValueError("rflow timesteps must be monotonically non-increasing")
+    dts = [
+        (float(t) - int(float(nt))) / float(num_train_timesteps)
+        for t, nt in zip(timesteps.tolist(), next_timesteps.tolist(), strict=True)
+    ]
+    if any(dt < 0.0 for dt in dts) or sum(dts) < 0.0:
+        raise ValueError("rflow schedule produces negative step size dt")
 
 
 def step_rflow(
@@ -117,9 +154,19 @@ def step_rflow(
     subtraction.
     """
 
-    dt = (float(timestep) - int(float(next_timestep))) / float(num_train_timesteps)
+    if num_train_timesteps < 1:
+        raise ValueError(f"num_train_timesteps must be >= 1; got {num_train_timesteps}")
+    t = float(timestep)
+    nt = float(next_timestep)
+    if not math.isfinite(t) or not math.isfinite(nt) or t < 0.0 or nt < 0.0:
+        raise ValueError(f"rflow timesteps must be finite and non-negative; got {t}, {nt}")
+    if nt > t:
+        raise ValueError(f"next_timestep {nt} must not exceed timestep {t}")
+    dt = (t - int(nt)) / float(num_train_timesteps)
+    if dt < 0.0:
+        raise ValueError(f"rflow step dt must be non-negative; got {dt}")
     z_next = z + v * dt
-    z_origin = z + v * (float(timestep) / float(num_train_timesteps))
+    z_origin = z + v * (t / float(num_train_timesteps))
     return z_next, z_origin, dt
 
 
@@ -165,6 +212,9 @@ def sample_rflow(
     if timesteps.ndim != 1 or timesteps.size < 1:
         raise ValueError("timesteps must be a 1-D schedule")
     next_timesteps = np.concatenate([timesteps[1:], np.zeros((1,), dtype=np.float32)])
+    _validate_schedule_timesteps(
+        timesteps, next_timesteps, num_train_timesteps=num_train_timesteps
+    )
     hidden = z
     for timestep, next_timestep in zip(timesteps.tolist(), next_timesteps.tolist(), strict=True):
         velocity = velocity_fn(hidden, float(timestep))
@@ -175,5 +225,6 @@ def sample_rflow(
             float(next_timestep),
             num_train_timesteps=num_train_timesteps,
         )
-    mx.eval(hidden)
+        # Materialize each step so the lazy graph does not retain all steps at once.
+        mx.eval(hidden)
     return hidden

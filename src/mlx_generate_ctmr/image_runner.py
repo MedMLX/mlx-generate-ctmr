@@ -19,9 +19,8 @@ import numpy as np
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import artifact
 from medmlx_core.runtime import import_mlx
-from medmlx_core.volumes import save_nifti
+from medmlx_core.volumes import write_volume
 
-from mlx_generate_ctmr._nifti import nib
 from mlx_generate_ctmr._records import RunResult
 from mlx_generate_ctmr.configurations import ModelConfiguration, get_configuration
 from mlx_generate_ctmr.image import (
@@ -344,9 +343,7 @@ def _execute_image(
         if result.image.shape != (1, 1, *size) or result.image.dtype != np.int16:
             raise ValueError("image-only output does not match the requested grid/int16 dtype")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        output = nib.Nifti1Image(result.image[0, 0], result.affine)
-        output.header.set_xyzt_units("mm", "unknown")
-        save_nifti(output, destination)
+        write_volume(destination, result.image[0, 0], result.affine, dtype=np.int16)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ModelExecutionError(f"NV-Generate-{config.name} MLX failed: {exc}") from exc
     return {

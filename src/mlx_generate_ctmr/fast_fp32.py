@@ -5,17 +5,17 @@ native kernels ported from lesiondiffusion-mlx, and adds fused residual and
 attention blocks that callers select with ``arithmetic is fast_fp32``:
 
 * 3x3x3 convolutions run as implicit GEMMs on the M5 neural accelerators
-  (``_nax_conv``) in its exact split-FP16 mode: FP32 accumulation with about
-  ``2^-22`` relative product error, not TF32. A preceding group norm and SiLU
-  are applied while packing the input, the residual block's time embedding is
-  a per-batch bias, and the skip path is added to the FP32 sum before the single
-  FP32 store. A nearest 2x upsampling is folded into the weights, and the
-  VAE's trilinear 2x upsampling is computed while packing, so neither
-  upsampled tensor is stored. Other GPUs and ``MLX_GENERATE_NAX_CONV=0`` use
-  MLX's FP32 ``conv3d`` after a separate group norm.
-* Group normalization uses a shifted-sum chunk reduction (``_group_norm``).
-* Self-attention over 32-wide heads uses the flash kernel in ``_flash_attention``
-  without materializing scores, so the attention scratch budget does not apply.
+  (``medmlx_core.nax_conv``) in its exact split-FP16 mode: FP32 accumulation
+  with about ``2^-22`` relative product error, not TF32. A preceding group norm
+  and SiLU are applied while packing the input, the residual block's time
+  embedding is a per-batch bias, and the skip path is added to the FP32 sum
+  before the single FP32 store. A nearest 2x upsampling is folded into the
+  weights, and the VAE's trilinear 2x upsampling is computed while packing, so
+  neither upsampled tensor is stored. Other GPUs and ``MLX_GENERATE_NAX_CONV=0``
+  use MLX's FP32 ``conv3d`` after a separate group norm.
+* Group normalization uses a shifted-sum chunk reduction (``medmlx_core.group_norm``).
+* Self-attention over 32-wide heads uses ``medmlx_core.flash_attention`` without
+  materializing scores, so the attention scratch budget does not apply.
 * Pointwise convolutions are FP32 matmuls on the NCDHW layout.
 
 Every operation accumulates in FP32, but neither reduction order nor the CUDA
@@ -40,14 +40,20 @@ if TYPE_CHECKING:
 import math
 import weakref
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 
 from medmlx_core import ops
+from medmlx_core.flash_attention import flash_attention, flash_eligible
 from medmlx_core.group_norm import (
     group_norm_affine,
     native_group_norm,
     native_group_norm_eligible,
 )
+from medmlx_core.nax_conv import nax_available as _core_nax_available
+from medmlx_core.nax_conv import nax_conv3d as _core_nax_conv3d
+from medmlx_core.nax_conv import nax_single_slab as _core_nax_single_slab
+from medmlx_core.nax_conv import pack_upsample_weight as _core_pack_upsample_weight
+from medmlx_core.nax_conv import pack_weight as _core_pack_weight
 from medmlx_core.ops import (
     avg_pool3d_ncdhw as avg_pool3d_ncdhw,
 )
@@ -62,8 +68,6 @@ from medmlx_core.ops import (
 )
 from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 
-from mlx_generate_ctmr._flash_attention import flash_attention, flash_eligible
-from mlx_generate_ctmr._nax_conv import nax_available, nax_conv3d, pack_upsample_weight, pack_weight
 from mlx_generate_ctmr.embed import (
     sinusoidal_timestep_embedding as sinusoidal_timestep_embedding,
 )
@@ -71,10 +75,55 @@ from mlx_generate_ctmr.source_vae import (
     upsample_trilinear_ncdhw as upsample_trilinear_ncdhw,
 )
 
+_NAX_DISABLE_ENV = "MLX_GENERATE_NAX_CONV"
+
 # Packed weights keyed by (id(weight), upsample). The weak reference both
 # validates that the id still names the same array and evicts on collection.
 _packed: dict[tuple[int, bool], tuple[weakref.ref[Array], Array]] = {}
 _VAE_SLAB_THRESHOLD = 2 * 1024**3  # bytes per full-resolution output feature map
+
+
+def _nax_available(mx: MlxRuntime) -> bool:
+    """Return whether this process should use NAX 3D convolutions."""
+    return _core_nax_available(mx, disable_env=_NAX_DISABLE_ENV)
+
+
+def unet_fits_single_slab(
+    *,
+    batch: int,
+    spatial: tuple[int, int, int],
+    in_channels: int,
+    channels: Sequence[int],
+    has_decoder: bool = True,
+) -> bool:
+    """Whether every UNet/ControlNet NAX 3x3x3 conv runs in a single slab (compile-safe)."""
+    depth, height, width = spatial
+    level_channels = tuple(int(ch) for ch in channels)
+    checks: list[tuple[int, int, int, int, int]] = [
+        (depth, height, width, in_channels, level_channels[0])
+    ]
+    n_levels = len(level_channels)
+    for level, ch in enumerate(level_channels):
+        scale = 1 << level
+        d_i, h_i, w_i = depth // scale, height // scale, width // scale
+        checks.append((d_i, h_i, w_i, ch, ch))
+        if has_decoder:
+            concat_ch = ch + level_channels[min(level + 1, n_levels - 1)]
+            checks.append((d_i, h_i, w_i, concat_ch, ch))
+    return all(
+        _core_nax_single_slab(
+            batch,
+            d,
+            h,
+            w,
+            c_in,
+            exact=True,
+            stride=1,
+            upsample=False,
+            out_channels=c_out,
+        )
+        for d, h, w, c_in, c_out in checks
+    )
 
 
 def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime) -> Array:
@@ -83,7 +132,11 @@ def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime) -> Array:
     hit = _packed.get(key)
     if hit is not None and hit[0]() is weight:
         return hit[1]
-    packed = (pack_upsample_weight if upsample else pack_weight)(weight, mx)
+    packed = (
+        _core_pack_upsample_weight(weight, mx, layout="ncdhw")
+        if upsample
+        else _core_pack_weight(weight, mx, layout="ncdhw")
+    )
     _packed[key] = (weakref.ref(weight, lambda _: _packed.pop(key, None)), packed)
     return packed
 
@@ -100,7 +153,7 @@ def _use_nax(array: Array, weight: Array, mx: MlxRuntime) -> bool:
     return (
         array.dtype == mx.float32
         and tuple(int(n) for n in weight.shape[2:]) == (3, 3, 3)
-        and nax_available(mx)
+        and _nax_available(mx)
     )
 
 
@@ -158,10 +211,11 @@ def conv3d_ncdhw(
     ):
         return small_channel_conv3d(array, weight, bias, layout="ncdhw", mx=mx)
     if padding == 1 and stride in (1, 2) and _use_nax(array, weight, mx):
-        return nax_conv3d(
+        return _core_nax_conv3d(
             array,
             _pack(weight, upsample=False, mx=mx),
             _bias(weight, bias, mx),
+            layout="ncdhw",
             stride=stride,
             mx=mx,
         )
@@ -205,10 +259,11 @@ def norm_conv3d_ncdhw(
             if norm is None
             else group_norm_affine(array, norm[0], norm[1], groups=num_groups, eps=eps, mx=mx)
         )
-        return nax_conv3d(
+        return _core_nax_conv3d(
             array,
             _pack(weight, upsample=upsample, mx=mx),
             bias,
+            layout="ncdhw",
             affine=affine,
             silu=apply_silu,
             upsample=upsample,
@@ -392,8 +447,14 @@ def _slabbed_vae_resblock(
     pending: deque[Array] = deque()
     for start, stop in spans:
         left, right = max(0, start - 1), min(depth, stop + 1)
-        window = nax_conv3d(
-            source[:, :, left:right], packed, conv1[1], affine=affine, silu=True, mx=mx
+        window = _core_nax_conv3d(
+            source[:, :, left:right],
+            packed,
+            conv1[1],
+            layout="ncdhw",
+            affine=affine,
+            silu=True,
+            mx=mx,
         )
         slab = mx.contiguous(window[:, :, start - left : stop - left])
         mx.eval(slab)
@@ -429,9 +490,9 @@ def _slabbed_vae_resblock(
         skip = source[:, :, left:right]
         if shortcut is not None:
             skip = pointwise_conv_ncdhw(skip, *shortcut, mx=mx)
-        window = nax_conv3d(
+        window = _core_nax_conv3d(
             mx.concatenate(neighbors, axis=2), packed, conv2[1],
-            affine=affine, silu=True, residual=skip, mx=mx,
+            layout="ncdhw", affine=affine, silu=True, residual=skip, mx=mx,
         )
         slab = mx.contiguous(window[:, :, start - left : stop - left])
         previous_edge = mx.contiguous(current[:, :, -1:])
@@ -453,7 +514,9 @@ def trilinear_conv3d_ncdhw(array: Array, weight: Array, bias: Array, *, mx: MlxR
     the materialized sequence used elsewhere.
     """
     if _use_nax(array, weight, mx):
-        return nax_conv3d(array, _pack(weight, upsample=False, mx=mx), bias, trilinear=True, mx=mx)
+        return _core_nax_conv3d(
+            array, _pack(weight, upsample=False, mx=mx), bias, layout="ncdhw", trilinear=True, mx=mx
+        )
     return conv3d_ncdhw(upsample_trilinear_ncdhw(array, mx=mx), weight, bias, padding=1, mx=mx)
 
 
@@ -482,8 +545,10 @@ def self_attention_tokens(
         )
         for name in ("q", "k", "v")
     )
-    if flash_eligible(query, key, heads, mx):
-        merged = flash_attention(query, key, value, heads=heads, scale=scale, mx=mx)
+    if flash_eligible(query, key, heads, mx, disable_env=_NAX_DISABLE_ENV):
+        merged = flash_attention(
+            query, key, value, heads=heads, scale=scale, disable_env=_NAX_DISABLE_ENV, mx=mx
+        )
     else:
         batch, length, channels = (int(n) for n in query.shape)
 

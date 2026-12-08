@@ -16,6 +16,13 @@ from dataclasses import dataclass
 import numpy as np
 from medmlx_core.layout import require_ncdhw
 
+from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr.ddpm import (
+    build_scaled_linear_schedule_arrays,
+    ddpm_step_arrays,
+    run_ddpm_loop,
+    validate_scaled_linear_arrays,
+)
 from mlx_generate_ctmr.decode import DEFAULT_OVERLAP, DEFAULT_ROI_SIZE
 from mlx_generate_ctmr.mask_decode import decode_mask_latent_to_labels_ncdhw
 from mlx_generate_ctmr.mask_unet import (
@@ -23,6 +30,8 @@ from mlx_generate_ctmr.mask_unet import (
     anatomy_size_context,
     denoise_mask_unet_ncdhw,
 )
+from mlx_generate_ctmr.precision import active_precision
+from mlx_generate_ctmr.unet_common import parse_unet_topology
 
 # Latent (N, C, D, H, W); the VAE upsamples 4x per axis, so 64**3 decodes to a 256**3
 # label volume (at 1.5 mm, a 384 mm cube).
@@ -98,21 +107,11 @@ def build_mask_ddpm_schedule(
     if bool(clip_sample):
         raise ValueError("paired-mask DDPM requires clip_sample=false")
 
-    # Torch linspace rounds its endpoints/step to fp32, then uses one FMA
-    # from the nearer endpoint. A float64 intermediate retains that single rounding.
-    start = np.float32(beta_start**0.5)
-    end = np.float32(beta_end**0.5)
-    step = np.float32((float(end) - float(start)) / (num_train_timesteps - 1))
-    indices = np.arange(num_train_timesteps, dtype=np.float64)
-    roots = np.where(
-        indices < num_train_timesteps // 2,
-        float(start) + indices * float(step),
-        float(end) - (num_train_timesteps - 1 - indices) * float(step),
-    ).astype(np.float32)
-    betas = roots * roots
-    alphas = np.float32(1.0) - betas
-    # The source CPU scheduler accumulates cumprod in double and stores fp32.
-    alphas_cumprod = np.cumprod(alphas, dtype=np.float64).astype(np.float32)
+    betas, alphas, alphas_cumprod = build_scaled_linear_schedule_arrays(
+        num_train_timesteps=num_train_timesteps,
+        beta_start=beta_start,
+        beta_end=beta_end,
+    )
     if num_inference_steps == 1:
         timesteps = np.asarray([num_train_timesteps - 1], dtype=np.int64)
     else:
@@ -181,51 +180,17 @@ def ddpm_step(
     """
 
     _validate_schedule(schedule, require_timesteps=False)
-    require_ncdhw(sample, name="ddpm sample")
-    require_ncdhw(model_output, name="ddpm model_output")
-    if tuple(int(dim) for dim in model_output.shape) != tuple(int(dim) for dim in sample.shape):
-        raise ValueError(
-            "ddpm model_output shape "
-            f"{tuple(int(dim) for dim in model_output.shape)} != sample shape "
-            f"{tuple(int(dim) for dim in sample.shape)}"
-        )
-    if int(timestep) < 0 or int(timestep) >= int(schedule.alphas_cumprod.shape[0]):
-        raise ValueError(f"timestep {timestep} is outside the DDPM schedule")
-
-    alpha_prod_t = schedule.alphas_cumprod[int(timestep)]
-    alpha_prod_t_prev = (
-        schedule.alphas_cumprod[int(timestep) - 1] if int(timestep) > 0 else np.float32(1.0)
-    )
-    beta_prod_t = np.float32(1.0) - alpha_prod_t
-    beta_prod_t_prev = np.float32(1.0) - alpha_prod_t_prev
-
-    # These are fp32 CPU scalars in the source scheduler. Keep each rounding
-    # before applying the resulting coefficients to the Metal arrays.
-    pred_original = (
-        sample - mx.array(np.sqrt(beta_prod_t), dtype=mx.float32) * model_output
-    ) / mx.array(np.sqrt(alpha_prod_t), dtype=mx.float32)
-    pred_original_coeff = np.sqrt(alpha_prod_t_prev) * schedule.betas[int(timestep)] / beta_prod_t
-    current_sample_coeff = np.sqrt(schedule.alphas[int(timestep)]) * beta_prod_t_prev / beta_prod_t
-    pred_prev = (
-        mx.array(pred_original_coeff, dtype=mx.float32) * pred_original
-        + mx.array(current_sample_coeff, dtype=mx.float32) * sample
-    )
-    if int(timestep) == 0:
-        return pred_prev, pred_original
-
-    variance = beta_prod_t_prev / beta_prod_t * schedule.betas[int(timestep)]
-    variance = np.maximum(variance, np.float32(1.0e-20))
-    step_noise = (
-        noise.astype(mx.float32)
-        if noise is not None
-        else mx.random.normal(sample.shape).astype(mx.float32)
-    )
-    require_ncdhw(step_noise, name="ddpm step noise")
-    if tuple(int(dim) for dim in step_noise.shape) != tuple(int(dim) for dim in sample.shape):
-        raise ValueError("ddpm step noise shape must match the sample shape")
-    return (
-        pred_prev + mx.array(np.sqrt(variance), dtype=mx.float32) * step_noise,
-        pred_original,
+    return ddpm_step_arrays(
+        model_output,
+        timestep,
+        sample,
+        schedule.betas,
+        schedule.alphas,
+        schedule.alphas_cumprod,
+        label="ddpm",
+        schedule_label="DDPM",
+        mx=mx,
+        noise=noise,
     )
 
 
@@ -251,21 +216,18 @@ def sample_ddpm(
         raise ValueError(
             f"step_noises length {len(step_noises)} != timesteps {int(schedule.timesteps.shape[0])}"
         )
-    hidden = latent.astype(mx.float32)
-    for index, timestep in enumerate(schedule.timesteps.tolist()):
-        eps = predict_eps(hidden, int(timestep))
-        noise = None if step_noises is None else step_noises[index]
-        hidden, _pred_original = ddpm_step(
-            eps,
-            int(timestep),
-            hidden,
-            schedule,
-            mx=mx,
-            noise=noise,
-        )
-        mx.eval(hidden)
-    mx.eval(hidden)
-    return hidden
+    return run_ddpm_loop(
+        latent,
+        predict_eps,
+        schedule.timesteps.tolist(),
+        schedule.betas,
+        schedule.alphas,
+        schedule.alphas_cumprod,
+        label="ddpm",
+        schedule_label="DDPM",
+        mx=mx,
+        step_noises=step_noises,
+    )
 
 
 def sample_mask_latent_ncdhw(
@@ -306,9 +268,8 @@ def sample_mask_latent_ncdhw(
     # Dice below 1 from 24 to 2.
     context = anatomy_size_context(anatomy_size, mx=mx).astype(mx.float16).astype(mx.float32)
 
-    def _predict_eps(current: Array, timestep: int) -> Array:
-        """Predict mask diffusion noise for one latent and timestep."""
-        t = mx.array([float(timestep)], dtype=mx.float32)
+    # Single-token cross-attention under fast-fp32 never invokes chunked SDPA eval().
+    def _step(current: Array, t: Array) -> Array:
         _t_emb, eps = denoise_mask_unet_ncdhw(
             current,
             t,
@@ -318,6 +279,29 @@ def sample_mask_latent_ncdhw(
             mx=mx,
         )
         return eps
+
+    raw_channels = constructor.get("channels")
+    topology = parse_unet_topology(
+        constructor,
+        channels=None if raw_channels is None else tuple(raw_channels),
+        default_resblock_updown=False,
+    )
+    can_compile = (
+        active_precision() == "fast-fp32"
+        and int(context.shape[1]) == 1
+        and fast_fp32.unet_fits_single_slab(
+            batch=int(hidden.shape[0]),
+            spatial=(int(hidden.shape[2]), int(hidden.shape[3]), int(hidden.shape[4])),
+            in_channels=int(hidden.shape[1]),
+            channels=topology.channels,
+        )
+    )
+    step_fn = mx.compile(_step) if can_compile else _step
+
+    def _predict_eps(current: Array, timestep: int) -> Array:
+        """Predict mask diffusion noise for one latent and timestep."""
+        t = mx.array([float(timestep)], dtype=mx.float32)
+        return step_fn(current, t)
 
     return sample_ddpm(
         hidden,
@@ -398,22 +382,12 @@ def _validate_schedule(
         raise ValueError("paired-mask DDPM schedule must use fixed_small variance")
     if schedule.clip_sample:
         raise ValueError("paired-mask DDPM schedule must not clip samples")
-    expected_shape = (PRODUCTION_MASK_NUM_TRAIN_TIMESTEPS,)
-    for name, values in (
-        ("betas", schedule.betas),
-        ("alphas", schedule.alphas),
-        ("alphas_cumprod", schedule.alphas_cumprod),
-    ):
-        if values.shape != expected_shape:
-            raise ValueError(f"paired-mask DDPM {name} must have shape {expected_shape}")
-    expected_schedule = build_mask_ddpm_schedule()
-    for name, values, expected in (
-        ("betas", schedule.betas, expected_schedule.betas),
-        ("alphas", schedule.alphas, expected_schedule.alphas),
-        ("alphas_cumprod", schedule.alphas_cumprod, expected_schedule.alphas_cumprod),
-    ):
-        if not np.array_equal(values, expected):
-            raise ValueError(f"paired-mask DDPM {name} do not match the pinned schedule")
+    validate_scaled_linear_arrays(
+        schedule.betas,
+        schedule.alphas,
+        schedule.alphas_cumprod,
+        label="paired-mask DDPM",
+    )
     if require_timesteps:
         if schedule.timesteps.ndim != 1:
             raise ValueError("paired-mask DDPM timesteps must be a one-dimensional schedule")

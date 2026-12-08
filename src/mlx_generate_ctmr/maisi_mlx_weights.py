@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from importlib.resources import files
 from importlib.resources.abc import Traversable
-from typing import Final, cast
-
-from medmlx_core.errors import InvalidInputError
+from typing import Final
 
 from mlx_generate_ctmr._records import Catalog
 from mlx_generate_ctmr.configurations import Configuration, get_configuration
@@ -26,6 +23,15 @@ from mlx_generate_ctmr.maisi_mlx_common import (
 )
 from mlx_generate_ctmr.maisi_mlx_common import PINNED_WEIGHTS_REPO as PINNED_WEIGHTS_REPO
 from mlx_generate_ctmr.maisi_mlx_common import PINNED_WEIGHTS_REVISION as PINNED_WEIGHTS_REVISION
+from mlx_generate_ctmr.maisi_mlx_common import (
+    classify_torch_layout as _classify_torch_layout,
+)
+from mlx_generate_ctmr.maisi_mlx_common import (
+    load_catalog_json,
+)
+from mlx_generate_ctmr.maisi_mlx_common import (
+    mlx_shape_for as _mlx_shape_for,
+)
 from mlx_generate_ctmr.maisi_mlx_common import parameter_count_of as parameter_count_of
 from mlx_generate_ctmr.maisi_mlx_common import source_pins as source_pins
 from mlx_generate_ctmr.maisi_mlx_common import validate_catalog as _validate_catalog
@@ -50,9 +56,6 @@ INVENTORY_PARAMETER_COUNTS: Final[dict[str, int]] = {
 }
 
 
-_LAYOUTS: Final[frozenset[str]] = IDENTITY_WEIGHT_LAYOUTS | {LAYOUT_CONV3D_W}
-
-
 def catalog_path() -> Traversable:
     """Return the packaged catalog resource path."""
 
@@ -62,10 +65,10 @@ def catalog_path() -> Traversable:
 def load_catalog(configuration: str = "ct") -> Catalog:
     """Load and validate the checked-in from-mask weight catalog."""
 
-    payload: object = json.loads(catalog_path().read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise InvalidInputError("MAISI MLX weight catalog must be a JSON object")
-    catalog = cast(Catalog, payload)
+    catalog = load_catalog_json(
+        catalog_path(),
+        error_message="MAISI MLX weight catalog must be a JSON object",
+    )
     validate_catalog(catalog)
     config = get_configuration(configuration)
     if config.name is not Configuration.CT:
@@ -104,30 +107,10 @@ def validate_catalog(
 def classify_torch_layout(name: str, torch_shape: Sequence[int]) -> str:
     """Return the inventory layout for one Torch parameter."""
 
-    rank = len(torch_shape)
-    if rank == 5 and name.endswith(".weight"):
-        return LAYOUT_CONV3D_W
-    if name == "class_embedding.weight" and rank == 2:
-        return LAYOUT_EMBED_W
-    if rank == 2 and name.endswith(".weight"):
-        return LAYOUT_LINEAR_W
-    if rank == 1 and name.endswith(".weight"):
-        return LAYOUT_GN_AFFINE
-    if rank == 1 and name.endswith(".bias"):
-        return LAYOUT_VECTOR
-    raise InvalidInputError(
-        f"cannot classify parameter {name!r} with torch shape {list(torch_shape)}"
-    )
+    return _classify_torch_layout(name, torch_shape)
 
 
 def mlx_shape_for(layout: str, torch_shape: Sequence[int]) -> tuple[int, ...]:
     """Return the destination shape after the named layout remap."""
 
-    if layout not in _LAYOUTS:
-        raise InvalidInputError(f"unknown MAISI MLX layout {layout!r}")
-    if layout == LAYOUT_CONV3D_W:
-        if len(torch_shape) != 5:
-            raise InvalidInputError(f"{layout} requires rank-5 [O,I,K]; got {list(torch_shape)}")
-        out_c, in_c, k_d, k_h, k_w = (int(dim) for dim in torch_shape)
-        return (out_c, k_d, k_h, k_w, in_c)
-    return tuple(int(dim) for dim in torch_shape)
+    return _mlx_shape_for(layout, torch_shape)

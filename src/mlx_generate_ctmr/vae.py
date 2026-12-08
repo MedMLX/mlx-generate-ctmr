@@ -59,8 +59,15 @@ def decode_vae_ncdhw(
         dim_split=1,
         arithmetic=arithmetic,
     )
-    decoded = run_vae_decoder_ncdhw(
-        post_quant, weights, constructor=constructor, mx=mx, arithmetic=arithmetic
+    def _decode_blocks(post_quant_input: Array) -> Array:
+        return run_vae_decoder_ncdhw(
+            post_quant_input, weights, constructor=constructor, mx=mx, arithmetic=arithmetic
+        )
+
+    decoded = (
+        _decode_blocks(post_quant)
+        if arithmetic is fast_fp32
+        else mx.compile(_decode_blocks)(post_quant)
     )
     return post_quant, decoded
 

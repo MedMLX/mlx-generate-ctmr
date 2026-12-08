@@ -20,9 +20,9 @@ from typing import cast
 import numpy as np
 from medmlx_core.errors import ModelExecutionError
 from medmlx_core.outputs import artifact
+from medmlx_core.volumes import read_volume
 
 from mlx_generate_ctmr._arrays import HostArray, RealArray
-from mlx_generate_ctmr._nifti import nib
 from mlx_generate_ctmr._records import JsonObject, RunResult
 
 
@@ -252,12 +252,10 @@ def generate_with_ct_qc(
         )
         directory = attempt_directory(output, index)
         result = generate(directory, attempt_seed)
-        image = nib.load(result["outputs"]["image"])
+        image = read_volume(result["outputs"]["image"], role="image", dtype=None)
         label_path = result["outputs"]["prepared_mask"]
-        labels = nib.load(label_path)
-        decision = adjudicate_ct_intensity(
-            np.asanyarray(image.dataobj), np.asanyarray(labels.dataobj), statistics
-        )
+        labels = read_volume(label_path, role="prepared_mask", dtype=None)
+        decision = adjudicate_ct_intensity(image.data, labels.data, statistics)
         payload = decision.to_payload()
         payload.update({"attempt": index + 1, "seed": attempt_seed})
         receipt = directory / "ct_intensity_qc.json"

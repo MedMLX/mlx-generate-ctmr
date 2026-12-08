@@ -12,11 +12,7 @@ if TYPE_CHECKING:
 from collections.abc import Mapping, Sequence
 
 from medmlx_core.layout import require_ncdhw
-from medmlx_core.ops import (
-    concat_channels_ncdhw,
-)
 
-from mlx_generate_ctmr import fast_fp32
 from mlx_generate_ctmr.attention import spatial_attention_ncdhw
 from mlx_generate_ctmr.embed import (
     add_class_to_time,
@@ -26,18 +22,26 @@ from mlx_generate_ctmr.embed import (
     embed_class,
 )
 from mlx_generate_ctmr.precision import unet_arithmetic
-from mlx_generate_ctmr.residual import residual_block_ncdhw
 from mlx_generate_ctmr.unet_common import (
-    apply_silu_mlp,
-    bool_sequence,
-    downsample_conv_ncdhw,
-    int_sequence,
-    per_level,
+    apply_out_head,
+    parse_unet_topology,
+    refuse_common_unsupported,
     required_weight,
-    upsample_conv_ncdhw,
+    run_down_blocks,
+    run_mid_block,
+    run_up_blocks,
 )
 from mlx_generate_ctmr.unet_common import (
-    prefixed_weights as _prefixed,
+    apply_silu_mlp as apply_silu_mlp,
+)
+from mlx_generate_ctmr.unet_common import (
+    bool_sequence as bool_sequence,
+)
+from mlx_generate_ctmr.unet_common import (
+    int_sequence as int_sequence,
+)
+from mlx_generate_ctmr.unet_common import (
+    per_level as per_level,
 )
 
 
@@ -85,17 +89,7 @@ def denoise_unet_ncdhw(
             f"unet input channels {int(x.shape[1])} != in_channels {constructor['in_channels']}"
         )
 
-    channels = int_sequence(constructor["num_channels"], name="num_channels")
-    n_levels = len(channels)
-    res_blocks = per_level(constructor["num_res_blocks"], n_levels, "num_res_blocks")
-    attn_levels = bool_sequence(constructor["attention_levels"], name="attention_levels")
-    if len(attn_levels) != n_levels:
-        raise ValueError("attention_levels length must match num_channels")
-    heads = per_level(constructor["num_head_channels"], n_levels, "num_head_channels")
-    groups = int(constructor["norm_num_groups"])
-    eps = float(constructor["norm_eps"])
-    include_fc = bool(constructor.get("include_fc", True))
-    resblock_updown = bool(constructor.get("resblock_updown", True))
+    topology = parse_unet_topology(constructor, default_resblock_updown=True)
 
     arithmetic = unet_arithmetic()
     t_emb, emb = _condition_embedding(
@@ -119,14 +113,14 @@ def denoise_unet_ncdhw(
         hidden,
         emb,
         weights,
-        channels=channels,
-        res_blocks=res_blocks,
-        attn_levels=attn_levels,
-        heads=heads,
-        groups=groups,
-        eps=eps,
-        include_fc=include_fc,
-        resblock_updown=resblock_updown,
+        channels=topology.channels,
+        res_blocks=topology.res_blocks,
+        attn_levels=topology.attn_levels,
+        heads=topology.heads,
+        groups=topology.groups,
+        eps=topology.eps,
+        include_fc=topology.include_fc,
+        resblock_updown=topology.resblock_updown,
         mx=mx,
         down_block_additional_residuals=down_block_additional_residuals,
     )
@@ -134,57 +128,47 @@ def denoise_unet_ncdhw(
         hidden,
         emb,
         weights,
-        heads=heads[-1],
-        groups=groups,
-        eps=eps,
-        include_fc=include_fc,
+        heads=topology.heads[-1],
+        groups=topology.groups,
+        eps=topology.eps,
+        include_fc=topology.include_fc,
         mx=mx,
     )
     if mid_block_additional_residual is not None:
         require_ncdhw(mid_block_additional_residual, name="unet mid residual")
         hidden = hidden + mid_block_additional_residual
-    hidden = _apply_up_blocks(
+    hidden = run_up_blocks(
         hidden,
         emb,
         skips,
         weights,
-        channels=channels,
-        res_blocks=res_blocks,
-        attn_levels=attn_levels,
-        heads=heads,
-        groups=groups,
-        eps=eps,
-        include_fc=include_fc,
-        resblock_updown=resblock_updown,
-        mx=mx,
-    )
-    if arithmetic is fast_fp32:
-        y = fast_fp32.norm_conv3d_ncdhw(
-            hidden,
-            required_weight(weights, "out.2.conv.weight"),
-            required_weight(weights, "out.2.conv.bias"),
-            norm=(required_weight(weights, "out.0.weight"), required_weight(weights, "out.0.bias")),
-            num_groups=groups,
-            eps=eps,
-            apply_silu=True,
+        channels=topology.channels,
+        res_blocks=topology.res_blocks,
+        attn_levels=topology.attn_levels,
+        heads=topology.heads,
+        groups=topology.groups,
+        eps=topology.eps,
+        apply_attention=lambda state, block_weights, n_heads: spatial_attention_ncdhw(
+            state,
+            block_weights,
+            num_groups=topology.groups,
+            eps=topology.eps,
+            num_head_channels=n_heads,
+            include_fc=topology.include_fc,
             mx=mx,
-        )
-        return t_emb, y
-    hidden = arithmetic.group_norm_ncdhw(
-        hidden,
-        required_weight(weights, "out.0.weight"),
-        required_weight(weights, "out.0.bias"),
-        num_groups=groups,
-        eps=eps,
+            arithmetic=arithmetic,
+        ),
         mx=mx,
+        arithmetic=arithmetic,
+        resblock_updown=topology.resblock_updown,
     )
-    hidden = arithmetic.silu(hidden, mx)
-    y = arithmetic.conv3d_ncdhw(
+    y = apply_out_head(
         hidden,
-        required_weight(weights, "out.2.conv.weight"),
-        required_weight(weights, "out.2.conv.bias"),
-        padding=1,
+        weights,
+        groups=topology.groups,
+        eps=topology.eps,
         mx=mx,
+        arithmetic=arithmetic,
     )
     return t_emb, y
 
@@ -296,66 +280,31 @@ def apply_down_blocks(
     residual added to the last skip.
     """
     arithmetic = unet_arithmetic()
-    skips: list[Array] = [hidden]
-    n_levels = len(channels)
-    for index, (_out_ch, n_res, has_attn, n_heads) in enumerate(
-        zip(channels, res_blocks, attn_levels, heads, strict=True)
-    ):
-        for res_index in range(n_res):
-            hidden = residual_block_ncdhw(
-                hidden,
-                emb,
-                _prefixed(weights, f"down_blocks.{index}.resnets.{res_index}"),
-                num_groups=groups,
-                eps=eps,
-                mx=mx,
-                arithmetic=arithmetic,
-            )
-            if has_attn:
-                hidden = spatial_attention_ncdhw(
-                    hidden,
-                    _prefixed(weights, f"down_blocks.{index}.attentions.{res_index}"),
-                    num_groups=groups,
-                    eps=eps,
-                    num_head_channels=n_heads,
-                    include_fc=include_fc,
-                    mx=mx,
-                    arithmetic=arithmetic,
-                )
-            skips.append(hidden)
-        if index != n_levels - 1:
-            if resblock_updown:
-                hidden = residual_block_ncdhw(
-                    hidden,
-                    emb,
-                    _prefixed(weights, f"down_blocks.{index}.downsampler"),
-                    num_groups=groups,
-                    eps=eps,
-                    mx=mx,
-                    down=True,
-                    arithmetic=arithmetic,
-                )
-            else:
-                hidden = downsample_conv_ncdhw(
-                    hidden,
-                    weights,
-                    f"down_blocks.{index}.downsampler",
-                    mx=mx,
-                    arithmetic=arithmetic,
-                )
-            skips.append(hidden)
-    if down_block_additional_residuals is not None:
-        extras = list(down_block_additional_residuals)
-        if len(extras) != len(skips):
-            raise ValueError(
-                f"ControlNet residuals length {len(extras)} != UNet skip count {len(skips)}"
-            )
-        for residual in extras:
-            require_ncdhw(residual, name="unet down residual")
-        skips = [skip + residual for skip, residual in zip(skips, extras, strict=True)]
-        # MONAI's in-place addition also updates h, which aliases the last skip.
-        hidden = skips[-1]
-    return hidden, skips
+    return run_down_blocks(
+        hidden,
+        emb,
+        weights,
+        channels=channels,
+        res_blocks=res_blocks,
+        attn_levels=attn_levels,
+        heads=heads,
+        groups=groups,
+        eps=eps,
+        apply_attention=lambda state, block_weights, n_heads: spatial_attention_ncdhw(
+            state,
+            block_weights,
+            num_groups=groups,
+            eps=eps,
+            num_head_channels=n_heads,
+            include_fc=include_fc,
+            mx=mx,
+            arithmetic=arithmetic,
+        ),
+        mx=mx,
+        arithmetic=arithmetic,
+        down_block_additional_residuals=down_block_additional_residuals,
+        resblock_updown=resblock_updown,
+    )
 
 
 def apply_mid_block(
@@ -371,122 +320,26 @@ def apply_mid_block(
 ) -> Array:
     """Run the conditioned middle residual-attention-residual blocks in NCDHW order."""
     arithmetic = unet_arithmetic()
-    hidden = residual_block_ncdhw(
+    return run_mid_block(
         hidden,
         emb,
-        _prefixed(weights, "middle_block.resnet_1"),
-        num_groups=groups,
+        weights,
+        heads=heads,
+        groups=groups,
         eps=eps,
+        apply_attention=lambda state, block_weights, n_heads: spatial_attention_ncdhw(
+            state,
+            block_weights,
+            num_groups=groups,
+            eps=eps,
+            num_head_channels=n_heads,
+            include_fc=include_fc,
+            mx=mx,
+            arithmetic=arithmetic,
+        ),
         mx=mx,
         arithmetic=arithmetic,
     )
-    hidden = spatial_attention_ncdhw(
-        hidden,
-        _prefixed(weights, "middle_block.attention"),
-        num_groups=groups,
-        eps=eps,
-        num_head_channels=heads,
-        include_fc=include_fc,
-        mx=mx,
-        arithmetic=arithmetic,
-    )
-    return residual_block_ncdhw(
-        hidden,
-        emb,
-        _prefixed(weights, "middle_block.resnet_2"),
-        num_groups=groups,
-        eps=eps,
-        mx=mx,
-        arithmetic=arithmetic,
-    )
-
-
-def _apply_up_blocks(
-    hidden: Array,
-    emb: Array,
-    skips: list[Array],
-    weights: Mapping[str, Array],
-    *,
-    channels: Sequence[int],
-    res_blocks: Sequence[int],
-    attn_levels: Sequence[bool],
-    heads: Sequence[int],
-    groups: int,
-    eps: float,
-    include_fc: bool,
-    mx: MlxRuntime,
-    resblock_updown: bool = True,
-) -> Array:
-    """Run the decoder half of the UNet, consuming `skips` (from the down path) in reverse.
-
-    Each level concatenates a skip along channels before every resblock, so
-    `n_res + 1` skips are used per level. Raises ValueError if the skip list is
-    too short or has leftovers.
-    """
-    arithmetic = unet_arithmetic()
-    n_levels = len(channels)
-    reversed_res = list(reversed(res_blocks))
-    reversed_attn = list(reversed(attn_levels))
-    reversed_heads = list(reversed(heads))
-    remaining = skips
-    for index in range(n_levels):
-        n_res = reversed_res[index] + 1
-        if len(remaining) < n_res:
-            raise ValueError(
-                f"UNet skip list too short: need {n_res} for "
-                f"up_blocks.{index}, have {len(remaining)}"
-            )
-        res_samples = remaining[-n_res:]
-        remaining = remaining[:-n_res]
-        has_attn = reversed_attn[index]
-        n_heads = reversed_heads[index]
-        for res_index in range(n_res):
-            skip = res_samples[-1]
-            res_samples = res_samples[:-1]
-            hidden = concat_channels_ncdhw(hidden, skip, mx)
-            hidden = residual_block_ncdhw(
-                hidden,
-                emb,
-                _prefixed(weights, f"up_blocks.{index}.resnets.{res_index}"),
-                num_groups=groups,
-                eps=eps,
-                mx=mx,
-                arithmetic=arithmetic,
-            )
-            if has_attn:
-                hidden = spatial_attention_ncdhw(
-                    hidden,
-                    _prefixed(weights, f"up_blocks.{index}.attentions.{res_index}"),
-                    num_groups=groups,
-                    eps=eps,
-                    num_head_channels=n_heads,
-                    include_fc=include_fc,
-                    mx=mx,
-                    arithmetic=arithmetic,
-                )
-        if index != n_levels - 1:
-            if resblock_updown:
-                hidden = residual_block_ncdhw(
-                    hidden,
-                    emb,
-                    _prefixed(weights, f"up_blocks.{index}.upsampler"),
-                    num_groups=groups,
-                    eps=eps,
-                    mx=mx,
-                    up=True,
-                    arithmetic=arithmetic,
-                )
-            else:
-                hidden = upsample_conv_ncdhw(
-                    hidden,
-                    weights,
-                    f"up_blocks.{index}.upsampler",
-                    mx=mx,
-                    arithmetic=arithmetic,
-                )
-    if remaining:
-        raise ValueError(f"UNet skip list leftover after up blocks: {len(remaining)}")
-    return hidden
 
 
 def _refuse_unsupported(constructor: RflowConstructor) -> None:
@@ -495,12 +348,6 @@ def _refuse_unsupported(constructor: RflowConstructor) -> None:
     ``resblock_updown=False`` (``ddpm-ct``) and the ``ddpm-ct`` top/bottom
     region-index inputs are both ported; see ``denoise_unet_ncdhw``.
     """
-
-    if int(constructor.get("spatial_dims", 3)) != 3:
-        raise ValueError("MAISI UNet dest is 3D NCDHW")
-    if bool(constructor.get("use_flash_attention")):
-        raise ValueError("CUDA flash attention is not an MLX destination")
+    refuse_common_unsupported(constructor, label="MAISI UNet")
     if bool(constructor.get("with_conditioning")):
         raise ValueError("MAISI UNet dest has with_conditioning=false")
-    if bool(constructor.get("use_combined_linear")):
-        raise ValueError("MAISI UNet dest uses separate QKV projections")

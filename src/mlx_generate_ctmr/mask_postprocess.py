@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import numpy as np
+from medmlx_core.postprocess import keep_largest_component
 from numpy.typing import NDArray
 from scipy import ndimage as _NDIMAGE
 
@@ -200,12 +201,7 @@ def suppress_non_largest_components[Scalar: np.generic](
 
 def _keep_largest_binary(mask: BoolArray) -> BoolArray:
     """Keep the largest 26-connected component of a binary mask."""
-    components, count = _NDIMAGE.label(mask, structure=_CONNECTIVITY_26)
-    if count == 0:
-        return np.zeros(mask.shape, dtype=bool)
-    sizes = np.bincount(components.ravel())
-    largest = int(np.argmax(sizes[1:]) + 1)
-    return components == largest
+    return keep_largest_component(mask, connectivity=3, keep_ties=False)
 
 
 def _dilate(mask: BoolArray) -> BoolArray:
