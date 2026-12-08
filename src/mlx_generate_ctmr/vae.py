@@ -25,6 +25,7 @@ from medmlx_core.ops import (
 )
 
 from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr.precision import active_precision
 from mlx_generate_ctmr.unet import bool_sequence, int_sequence
 
 
@@ -415,6 +416,7 @@ def _run_encoder(
         mx=mx,
         num_splits=splits,
         dim_split=dim_split,
+        arithmetic=fast_fp32 if active_precision() == "fast-fp32" else ops,
     )
     index = 1
     for level, (_block_out, n_res, has_attn) in enumerate(

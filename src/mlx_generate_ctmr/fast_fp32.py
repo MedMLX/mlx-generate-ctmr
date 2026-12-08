@@ -60,6 +60,7 @@ from medmlx_core.ops import (
 from medmlx_core.ops import (
     upsample_nearest_ncdhw as upsample_nearest_ncdhw,
 )
+from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 
 from mlx_generate_ctmr._flash_attention import flash_attention, flash_eligible
 from mlx_generate_ctmr._nax_conv import nax_available, nax_conv3d, pack_upsample_weight, pack_weight
@@ -149,6 +150,13 @@ def conv3d_ncdhw(
     kernel = int(weight.shape[2])
     if kernel == 1 and padding == 0 and stride == 1:
         return pointwise_conv_ncdhw(array, weight, bias, mx=mx)
+    if (
+        int(weight.shape[1]) == 1
+        and small_channel_conv3d_eligible(
+            array, weight, layout="ncdhw", padding=padding, stride=stride
+        )
+    ):
+        return small_channel_conv3d(array, weight, bias, layout="ncdhw", mx=mx)
     if padding == 1 and stride in (1, 2) and _use_nax(array, weight, mx):
         return nax_conv3d(
             array,
@@ -157,6 +165,10 @@ def conv3d_ncdhw(
             stride=stride,
             mx=mx,
         )
+    if small_channel_conv3d_eligible(
+        array, weight, layout="ncdhw", padding=padding, stride=stride
+    ):
+        return small_channel_conv3d(array, weight, bias, layout="ncdhw", mx=mx)
     return ops.conv3d_ncdhw(array, weight, bias, padding=padding, stride=stride, mx=mx)
 
 
