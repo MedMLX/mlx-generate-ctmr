@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
+    from medmlx_core.volume_workspace import FloatArray, SlabSink
+    from numpy.typing import NDArray
 
     from mlx_generate_ctmr._types import Array, VaeArithmetic, VaeConstructor
 
@@ -92,7 +94,7 @@ def sliding_window_ncdhw(
         ValueError: If ``mode`` is not ``"gaussian"``, ``z_scale`` is not 4, the
             window or overlap is invalid, or ``predict`` returns the wrong size.
     """
-    from medmlx_core.sliding_window import dense_patch_slices
+    from medmlx_core.sliding_window import MlxSlabAccumulator, dense_patch_slices
 
     require_ncdhw(latent, name="sliding-window latent")
     if mode != DEFAULT_MODE:
@@ -106,47 +108,50 @@ def sliding_window_ncdhw(
     interval = scan_interval(spatial, roi_size, overlap)
     windows = dense_patch_slices(spatial, roi_size, interval)
     weights = gaussian_importance_ncdhw(roi_size, mx=mx, sigma_scale=sigma_scale)
-    # Every decoded 4x4x4 block has the same weight as its latent voxel.
-    block_weights = weights[:, :, :, None, :, None, :, None]
-    weight_sum = mx.zeros((1, 1, *spatial), dtype=mx.float32)
-    output: Array | None = None
-    for depth, height, width in windows:
-        pred = predict(padded[:, :, depth, height, width])
+    crop = tuple(
+        slice(before, size - after) for size, (before, after) in zip(spatial, pads, strict=True)
+    )
+    output: NDArray[np.float32] | None = None
+    slab: MlxSlabAccumulator | None = None
+    for window in windows:
+        pred = predict(padded[(slice(None), slice(None), *window)])
         require_ncdhw(pred, name="sliding-window prediction")
         _require_output_scale(pred, roi_size, z_scale)
-        out_depth = slice(depth.start * z_scale, depth.stop * z_scale)
-        out_height = slice(height.start * z_scale, height.stop * z_scale)
-        out_width = slice(width.start * z_scale, width.stop * z_scale)
         if output is None:
-            out_spatial = tuple(axis * z_scale for axis in spatial)
-            output = mx.zeros(
-                (int(pred.shape[0]), int(pred.shape[1]), *out_spatial),
-                dtype=mx.float32,
+            n, c = pred.shape[:2]
+            output = np.empty(
+                (n, c, *(size * z_scale for size in latent.shape[2:])), dtype=np.float32
             )
-        start = mx.array([depth.start, height.start, width.start])
-        weighted = mx.reshape(
-            _decoded_blocks(pred, roi_size, z_scale, mx) * block_weights, pred.shape
-        )
-        output = mx.slice_update(
-            output, output[:, :, out_depth, out_height, out_width] + weighted,
-            start * z_scale, axes=(2, 3, 4),
-        )
-        weight_sum = mx.slice_update(
-            weight_sum, weight_sum[:, :, depth, height, width] + weights, start, axes=(2, 3, 4)
-        )
-        # Evaluate per window so the lazy graph does not keep every window's decoder
-        # activations alive at once; this is what bounds peak memory when tiling.
-        mx.eval(output, weight_sum)
-        del pred, weighted
-    if output is None:
+            slab = MlxSlabAccumulator(
+                spatial, roi_size, crop, n * c * z_scale**3, weights[0, 0],
+                _decoded_slab_sink(output, z_scale),
+            )
+        # The 64 decoded positions in each latent cell share one Gaussian count.
+        # Treat those positions as channels to stitch at latent-grid resolution.
+        blocks = _decoded_blocks(pred, roi_size, z_scale, mx)
+        channels = mx.reshape(mx.transpose(blocks, (0, 1, 3, 5, 7, 2, 4, 6)), (-1, *roi_size))
+        assert slab is not None
+        slab.add(0, window, channels * weights[0, 0])
+        del channels, blocks, pred
+    if output is None or slab is None:
         raise ValueError("sliding window produced no patches")
-    stitched = mx.reshape(
-        _decoded_blocks(output, spatial, z_scale, mx) / weight_sum[:, :, :, None, :, None, :, None],
-        output.shape,
-    )
-    stitched = _crop_decoded_pads(stitched, pads, z_scale)
-    mx.eval(stitched)
-    return stitched
+    slab.finish()
+    decoded = mx.array(output)
+    mx.eval(decoded)
+    return decoded
+
+
+def _decoded_slab_sink(output: NDArray[np.float32], scale: int) -> SlabSink:
+    """Write finalized latent planes directly to the cropped NCDHW host volume."""
+    n, c, d, h, w = output.shape
+    grid = output.reshape(n, c, d // scale, scale, h // scale, scale, w // scale, scale)
+
+    def write(_image: int, first: int, values: FloatArray) -> None:
+        _, depth, height, width = values.shape
+        blocks = values.reshape(n, c, scale, scale, scale, depth, height, width)
+        grid[:, :, first:first + depth] = blocks.transpose(0, 1, 5, 2, 6, 3, 7, 4)
+
+    return write
 
 
 def sliding_window_decode_ncdhw(
@@ -259,7 +264,7 @@ def _pad_latent_to_roi(
 
     Axes already at least as large as the window are untouched. The extra voxels
     are split with the smaller half in front. Returns the latent and the
-    (before, after) latent-voxel pads for `_crop_decoded_pads`.
+    (before, after) latent-voxel pads for cropping finalized output slabs.
     """
     pads: list[tuple[int, int]] = []
     for axis, window in enumerate(roi):
@@ -271,28 +276,6 @@ def _pad_latent_to_roi(
     if any(before or after for before, after in (pad_d, pad_h, pad_w)):
         latent = mx.pad(latent, [(0, 0), (0, 0), pad_d, pad_h, pad_w])
     return latent, (pad_d, pad_h, pad_w)
-
-
-def _crop_decoded_pads(
-    decoded: Array,
-    pads: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
-    z_scale: int,
-) -> Array:
-    """Crop the pads added by `_pad_latent_to_roi` from an NCDHW decode.
-
-    `z_scale` is the latent-to-voxel upsampling factor.
-    """
-    slices: list[slice] = []
-    spatial = tuple(int(size) for size in decoded.shape[2:])
-    for (before, after), size in zip(pads, spatial, strict=True):
-        start = before * z_scale
-        stop = int(size) - after * z_scale
-        slices.append(slice(start, stop))
-    if all(
-        item.start == 0 and item.stop == size for item, size in zip(slices, spatial, strict=True)
-    ):
-        return decoded
-    return decoded[:, :, slices[0], slices[1], slices[2]]
 
 
 def _decoded_blocks(array: Array, grid: tuple[int, int, int], scale: int, mx: MlxRuntime) -> Array:

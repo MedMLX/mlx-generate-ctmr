@@ -194,7 +194,7 @@ def run_down_blocks(
     heads: Sequence[int],
     groups: int,
     eps: float,
-    apply_attention: Callable[[Array, Mapping[str, Array], int], Array],
+    apply_attention: Callable[[Array, str, int], Array],
     mx: MlxRuntime,
     arithmetic: ResidualArithmetic,
     down_block_additional_residuals: Sequence[Array] | None = None,
@@ -219,7 +219,7 @@ def run_down_blocks(
             if has_attn:
                 hidden = apply_attention(
                     hidden,
-                    prefixed_weights(weights, f"down_blocks.{index}.attentions.{res_index}"),
+                    f"down_blocks.{index}.attentions.{res_index}",
                     n_heads,
                 )
             skips.append(hidden)
@@ -266,7 +266,7 @@ def run_mid_block(
     heads: int,
     groups: int,
     eps: float,
-    apply_attention: Callable[[Array, Mapping[str, Array], int], Array],
+    apply_attention: Callable[[Array, str, int], Array],
     mx: MlxRuntime,
     arithmetic: ResidualArithmetic,
 ) -> Array:
@@ -280,7 +280,7 @@ def run_mid_block(
         mx=mx,
         arithmetic=arithmetic,
     )
-    hidden = apply_attention(hidden, prefixed_weights(weights, "middle_block.attention"), heads)
+    hidden = apply_attention(hidden, "middle_block.attention", heads)
     return residual_block_ncdhw(
         hidden,
         emb,
@@ -304,7 +304,7 @@ def run_up_blocks(
     heads: Sequence[int],
     groups: int,
     eps: float,
-    apply_attention: Callable[[Array, Mapping[str, Array], int], Array],
+    apply_attention: Callable[[Array, str, int], Array],
     mx: MlxRuntime,
     arithmetic: ResidualArithmetic,
     resblock_updown: bool = True,
@@ -343,7 +343,7 @@ def run_up_blocks(
             if has_attn:
                 hidden = apply_attention(
                     hidden,
-                    prefixed_weights(weights, f"up_blocks.{index}.attentions.{res_index}"),
+                    f"up_blocks.{index}.attentions.{res_index}",
                     n_heads,
                 )
         if index != n_levels - 1:

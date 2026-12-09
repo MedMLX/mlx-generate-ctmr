@@ -88,8 +88,10 @@ def _networks(
         )
         output["hu"] = decode.to_hu_ncdhw(output["decoded"], mx.ones_like(output["decoded"]), mx)
     elif kind == "mask_unet":
+        context = mask_unet.anatomy_size_context(arrays["context"], mx=mx)
         output["embedding"], output["eps"] = mask_unet.denoise_mask_unet_ncdhw(
-            x, t, arrays["context"], state, constructor=cast("MaskUnetConstructor", config), mx=mx
+            x, t, context, state, constructor=cast("MaskUnetConstructor", config), mx=mx,
+            prepared_blocks=mask_unet.prepare_mask_context(context, state, mx),
         )
     elif kind == "unet":
         output["embedding"], output["velocity"] = unet.denoise_unet_ncdhw(

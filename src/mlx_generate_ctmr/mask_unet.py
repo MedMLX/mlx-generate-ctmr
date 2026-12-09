@@ -10,12 +10,13 @@ if TYPE_CHECKING:
     from mlx_generate_ctmr._types import Array, HostArray, MaskUnetConstructor, ResidualArithmetic
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from medmlx_core import ops
 from medmlx_core.layout import require_ncdhw
 
 from mlx_generate_ctmr import fast_fp32
-from mlx_generate_ctmr.attention import spatial_transformer_ncdhw
+from mlx_generate_ctmr.attention import project_mask_context, spatial_transformer_ncdhw
 from mlx_generate_ctmr.embed import sinusoidal_timestep_embedding
 from mlx_generate_ctmr.precision import active_precision
 from mlx_generate_ctmr.unet_common import (
@@ -23,6 +24,7 @@ from mlx_generate_ctmr.unet_common import (
     apply_silu_mlp,
     int_sequence,
     parse_unet_topology,
+    prefixed_weights,
     refuse_common_unsupported,
     required_weight,
     run_down_blocks,
@@ -93,6 +95,28 @@ def anatomy_size_context(
     )
 
 
+@dataclass(frozen=True)
+class MaskAttentionBlock:
+    """Weights and fixed anatomy projection for one block during one sample."""
+
+    weights: Mapping[str, Array]
+    projection: Array | tuple[Array, Array]
+
+
+def prepare_mask_context(
+    context: Array, weights: Mapping[str, Array], mx: MlxRuntime,
+) -> dict[str, MaskAttentionBlock]:
+    """Project this sample's fixed anatomy token(s) once per transformer layer."""
+    suffix = ".transformer_blocks.0.attn2.to_v.weight"
+    prefixes = (key.removesuffix(suffix) for key in weights if key.endswith(suffix))
+    blocks: dict[str, MaskAttentionBlock] = {}
+    for prefix in prefixes:
+        layer = prefixed_weights(weights, prefix)
+        blocks[prefix] = MaskAttentionBlock(layer, project_mask_context(context, layer, mx))
+    mx.eval(*(block.projection for block in blocks.values()))
+    return blocks
+
+
 def denoise_mask_unet_ncdhw(
     x: Array,
     timesteps: Array,
@@ -101,6 +125,7 @@ def denoise_mask_unet_ncdhw(
     *,
     constructor: MaskUnetConstructor,
     mx: MlxRuntime,
+    prepared_blocks: Mapping[str, MaskAttentionBlock] | None = None,
 ) -> tuple[Array, Array]:
     """Run the paired-mask UNet once; returns ``(t_emb, eps)``.
 
@@ -146,13 +171,15 @@ def denoise_mask_unet_ncdhw(
     arithmetic = _arithmetic()
 
     def apply_cross_attention(
-        state: Array, block_weights: Mapping[str, Array], n_heads: int
+        state: Array, prefix: str, n_heads: int
     ) -> Array:
         """Run one cross-attention spatial transformer block."""
+        block = None if prepared_blocks is None else prepared_blocks[prefix]
         return spatial_transformer_ncdhw(
             state,
             conditioning,
-            block_weights,
+            prefixed_weights(weights, prefix) if block is None else block.weights,
+            projected_context=None if block is None else block.projection,
             num_groups=topology.groups,
             eps=topology.eps,
             num_head_channels=n_heads,

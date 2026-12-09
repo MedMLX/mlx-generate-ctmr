@@ -156,6 +156,28 @@ def spatial_attention_ncdhw(
     return x + tokens_to_ncdhw(merged, spatial, mx)
 
 
+def _single_token_bias(context: Array, weights: Mapping[str, Array], mx: MlxRuntime) -> Array:
+    """For one key the softmax is one, so the output projection is query independent."""
+    prefix = "transformer_blocks.0.attn2"
+    value = linear(context, weights[f"{prefix}.to_v.weight"], None, mx)
+    return linear(
+        value, weights[f"{prefix}.out_proj.weight"], weights[f"{prefix}.out_proj.bias"], mx
+    )
+
+
+def project_mask_context(
+    context: Array, weights: Mapping[str, Array], mx: MlxRuntime,
+) -> Array | tuple[Array, Array]:
+    """Evaluate the anatomy-dependent part of one transformer's cross-attention."""
+    if active_precision() == "fast-fp32" and context.shape[1] == 1:
+        return _single_token_bias(context, weights, mx)
+    prefix = "transformer_blocks.0.attn2"
+    return (
+        linear(context, weights[f"{prefix}.to_k.weight"], None, mx),
+        linear(context, weights[f"{prefix}.to_v.weight"], None, mx),
+    )
+
+
 def spatial_transformer_ncdhw(
     x: Array,
     context: Array | None,
@@ -167,6 +189,7 @@ def spatial_transformer_ncdhw(
     cross_attention_dim: int,
     include_fc: bool,
     mx: MlxRuntime,
+    projected_context: Array | tuple[Array, Array] | None = None,
 ) -> Array:
     """Mask-UNet spatial transformer block: self-attention, cross-attention, GEGLU.
 
@@ -255,18 +278,11 @@ def spatial_transformer_ncdhw(
     tokens = attended + tokens
 
     if fast and context is not None and int(context.shape[1]) == 1:
-        # A single key gets softmax weight exactly 1, so every query receives the
-        # projected value; skip the query/key projections and broadcast it.
-        value = linear(context, weights["transformer_blocks.0.attn2.to_v.weight"], None, mx)
-        tokens = (
-            linear(
-                value,
-                weights["transformer_blocks.0.attn2.out_proj.weight"],
-                weights["transformer_blocks.0.attn2.out_proj.bias"],
-                mx,
-            )
-            + tokens
-        )
+        bias = projected_context
+        if bias is None:
+            bias = _single_token_bias(context, weights, mx)
+        assert not isinstance(bias, tuple)
+        tokens = bias + tokens
     else:
         cross_input = _layer_norm(
             tokens,
@@ -274,6 +290,7 @@ def spatial_transformer_ncdhw(
             weights["transformer_blocks.0.norm2.bias"],
             mx=mx,
         )
+        assert projected_context is None or isinstance(projected_context, tuple)
         tokens = (
             _attention_tokens(
                 cross_input,
@@ -285,6 +302,7 @@ def spatial_transformer_ncdhw(
                 qkv_bias=False,
                 include_fc=True,
                 allow_query_chunking=False,
+                projected_kv=projected_context,
                 mx=mx,
             )
             + tokens
@@ -355,6 +373,7 @@ def _attention_tokens(
     allow_query_chunking: bool,
     mx: MlxRuntime,
     arithmetic: AttentionArithmetic | None = None,
+    projected_kv: tuple[Array, Array] | None = None,
 ) -> Array:
     """Project query, key, and value tokens and combine their attention outputs."""
     project = linear if arithmetic is None else arithmetic.linear
@@ -370,26 +389,18 @@ def _attention_tokens(
         heads,
         mx,
     )
-    key = _heads(
-        project(
-            key_value_tokens,
-            weights[f"{prefix}.to_k.weight"],
-            _bias(weights, f"{prefix}.to_k", qkv_bias=qkv_bias),
-            mx,
-        ),
-        heads,
-        mx,
-    )
-    value = _heads(
-        project(
-            key_value_tokens,
-            weights[f"{prefix}.to_v.weight"],
-            _bias(weights, f"{prefix}.to_v", qkv_bias=qkv_bias),
-            mx,
-        ),
-        heads,
-        mx,
-    )
+    if projected_kv is None:
+        key = project(
+            key_value_tokens, weights[f"{prefix}.to_k.weight"],
+            _bias(weights, f"{prefix}.to_k", qkv_bias=qkv_bias), mx,
+        )
+        value = project(
+            key_value_tokens, weights[f"{prefix}.to_v.weight"],
+            _bias(weights, f"{prefix}.to_v", qkv_bias=qkv_bias), mx,
+        )
+    else:
+        key, value = projected_kv
+    key, value = _heads(key, heads, mx), _heads(value, heads, mx)
     attended = _scaled_dot_product_attention(
         query,
         key,

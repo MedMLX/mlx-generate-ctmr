@@ -29,6 +29,7 @@ from mlx_generate_ctmr.mask_unet import (
     PRODUCTION_MASK_UNET_CONSTRUCTOR,
     anatomy_size_context,
     denoise_mask_unet_ncdhw,
+    prepare_mask_context,
 )
 from mlx_generate_ctmr.precision import active_precision
 from mlx_generate_ctmr.unet_common import parse_unet_topology
@@ -268,6 +269,8 @@ def sample_mask_latent_ncdhw(
     # Dice below 1 from 24 to 2.
     context = anatomy_size_context(anatomy_size, mx=mx).astype(mx.float16).astype(mx.float32)
 
+    blocks = prepare_mask_context(context, unet_weights, mx)
+
     # Single-token cross-attention under fast-fp32 never invokes chunked SDPA eval().
     def _step(current: Array, t: Array) -> Array:
         _t_emb, eps = denoise_mask_unet_ncdhw(
@@ -277,6 +280,7 @@ def sample_mask_latent_ncdhw(
             unet_weights,
             constructor=constructor,
             mx=mx,
+            prepared_blocks=blocks,
         )
         return eps
 

@@ -25,6 +25,7 @@ from mlx_generate_ctmr.precision import unet_arithmetic
 from mlx_generate_ctmr.unet_common import (
     apply_out_head,
     parse_unet_topology,
+    prefixed_weights,
     refuse_common_unsupported,
     required_weight,
     run_down_blocks,
@@ -148,9 +149,9 @@ def denoise_unet_ncdhw(
         heads=topology.heads,
         groups=topology.groups,
         eps=topology.eps,
-        apply_attention=lambda state, block_weights, n_heads: spatial_attention_ncdhw(
+        apply_attention=lambda state, prefix, n_heads: spatial_attention_ncdhw(
             state,
-            block_weights,
+            prefixed_weights(weights, prefix),
             num_groups=topology.groups,
             eps=topology.eps,
             num_head_channels=n_heads,
@@ -290,9 +291,9 @@ def apply_down_blocks(
         heads=heads,
         groups=groups,
         eps=eps,
-        apply_attention=lambda state, block_weights, n_heads: spatial_attention_ncdhw(
+        apply_attention=lambda state, prefix, n_heads: spatial_attention_ncdhw(
             state,
-            block_weights,
+            prefixed_weights(weights, prefix),
             num_groups=groups,
             eps=eps,
             num_head_channels=n_heads,
@@ -327,9 +328,9 @@ def apply_mid_block(
         heads=heads,
         groups=groups,
         eps=eps,
-        apply_attention=lambda state, block_weights, n_heads: spatial_attention_ncdhw(
+        apply_attention=lambda state, prefix, n_heads: spatial_attention_ncdhw(
             state,
-            block_weights,
+            prefixed_weights(weights, prefix),
             num_groups=groups,
             eps=eps,
             num_head_channels=n_heads,
