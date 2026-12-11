@@ -1,16 +1,18 @@
 <div align="center">
 
-# mlx-generate-ctmr
+# MLX-Generate-CTMR
 
 Generate synthetic 3D CT and MRI on Apple Silicon with NVIDIA NV-Generate and native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
-[![Python](https://img.shields.io/pypi/pyversions/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
+[![PyPI](https://img.shields.io/pypi/v/mlx-generate-ctmr?color=555555)](https://pypi.org/project/mlx-generate-ctmr/)
+[![Python](https://img.shields.io/pypi/pyversions/mlx-generate-ctmr?color=555555)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-generate-ctmr.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/mlx-generate-ctmr)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/mlx-generate-ctmr)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+
+[Model guide](https://medmlx.org/models/mlx-generate-ctmr/) · [Weights](https://huggingface.co/MedMLX/mlx-generate-ctmr) · [Original model](https://github.com/NVIDIA-Medtech/NV-Generate-CTMR)
 
 <img src="https://raw.githubusercontent.com/MedMLX/mlx-generate-ctmr/main/docs/example.png" alt="Synthetic axial CT of the abdomen, liver and chest, and synthetic T1, T2 and FLAIR brain MR" width="100%">
 
