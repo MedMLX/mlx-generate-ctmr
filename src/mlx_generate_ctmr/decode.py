@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from medmlx_core.volume_workspace import FloatArray, SlabSink
     from numpy.typing import NDArray
 
-    from mlx_generate_ctmr._types import Array, VaeArithmetic, VaeConstructor
+    from mlx_generate_ctmr._types import Array, HostArray, VaeArithmetic, VaeConstructor
 
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -71,29 +71,39 @@ def gaussian_importance_ncdhw(
     return mx.array(importance[None, None], dtype=mx.float32)
 
 
-def sliding_window_ncdhw(
+def _decoded_label_mlx_sink(
+    output: NDArray[np.int32], lookup_mx: Array, c_channels: int, scale: int, mx: MlxRuntime
+) -> Callable[[int, int, Array], None]:
+    """Argmax finalized slabs on Metal via lookup table without exporting logits to host."""
+    n, _, d, h, w = output.shape
+    grid = output.reshape(n, d // scale, scale, h // scale, scale, w // scale, scale)
+
+    def write(_image: int, first: int, values: Array) -> None:
+        _, depth, height, width = values.shape
+        blocks = mx.reshape(values, (n, c_channels, scale, scale, scale, depth, height, width))
+        class_idx = mx.transpose(mx.argmax(blocks, axis=1), (0, 4, 1, 5, 2, 6, 3))
+        labels = lookup_mx[class_idx]
+        mx.eval(labels)
+        grid[:, first : first + depth] = np.asarray(labels, dtype=np.int32)
+
+    return write
+
+
+def _run_sliding_window_accumulate(
     latent: Array,
     predict: Callable[[Array], Array],
     *,
     mx: MlxRuntime,
-    roi: Sequence[int] = DEFAULT_ROI_SIZE,
-    overlap: float = DEFAULT_OVERLAP,
-    sigma_scale: float = DEFAULT_SIGMA_SCALE,
-    mode: str = DEFAULT_MODE,
-    z_scale: int = Z_SCALE,
-) -> Array:
-    """Apply ``predict`` to overlapping latent windows and blend with a Gaussian weight.
-
-    ``latent`` is ``(N, C, D, H, W)``; ``roi`` is the window size in latent voxels.
-    ``predict`` maps one latent window to an output window ``z_scale`` times larger
-    along each spatial axis. A latent smaller than ``roi`` is zero-padded (centered)
-    and the result cropped back. Returns ``(N, C_out, D*z_scale, H*z_scale,
-    W*z_scale)`` float32, already evaluated.
-
-    Raises:
-        ValueError: If ``mode`` is not ``"gaussian"``, ``z_scale`` is not 4, the
-            window or overlap is invalid, or ``predict`` returns the wrong size.
-    """
+    roi: Sequence[int],
+    overlap: float,
+    sigma_scale: float,
+    mode: str,
+    z_scale: int,
+    make_output: Callable[
+        [int, int, tuple[int, ...]],
+        tuple[SlabSink | None, Callable[[int, int, Array], None] | None, object],
+    ],
+) -> object:
     from medmlx_core.sliding_window import MlxSlabAccumulator, dense_patch_slices
 
     require_ncdhw(latent, name="sliding-window latent")
@@ -111,32 +121,68 @@ def sliding_window_ncdhw(
     crop = tuple(
         slice(before, size - after) for size, (before, after) in zip(spatial, pads, strict=True)
     )
-    output: NDArray[np.float32] | None = None
+    out_dims = tuple(int(size) * z_scale for size in latent.shape[2:])
+    result_obj: object = None
     slab: MlxSlabAccumulator | None = None
     for window in windows:
         pred = predict(padded[(slice(None), slice(None), *window)])
         require_ncdhw(pred, name="sliding-window prediction")
         _require_output_scale(pred, roi_size, z_scale)
-        if output is None:
-            n, c = pred.shape[:2]
-            output = np.empty(
-                (n, c, *(size * z_scale for size in latent.shape[2:])), dtype=np.float32
-            )
+        if slab is None:
+            n, c = int(pred.shape[0]), int(pred.shape[1])
+            host_sink, mlx_sink, result_obj = make_output(n, c, out_dims)
             slab = MlxSlabAccumulator(
-                spatial, roi_size, crop, n * c * z_scale**3, weights[0, 0],
-                _decoded_slab_sink(output, z_scale),
+                spatial,
+                roi_size,
+                crop,
+                n * c * z_scale**3,
+                weights[0, 0],
+                host_sink,
+                mlx_sink=mlx_sink,
             )
-        # The 64 decoded positions in each latent cell share one Gaussian count.
-        # Treat those positions as channels to stitch at latent-grid resolution.
         blocks = _decoded_blocks(pred, roi_size, z_scale, mx)
         channels = mx.reshape(mx.transpose(blocks, (0, 1, 3, 5, 7, 2, 4, 6)), (-1, *roi_size))
-        assert slab is not None
         slab.add(0, window, channels * weights[0, 0])
         del channels, blocks, pred
-    if output is None or slab is None:
+    if slab is None or result_obj is None:
         raise ValueError("sliding window produced no patches")
     slab.finish()
-    decoded = mx.array(output)
+    return result_obj
+
+
+def sliding_window_ncdhw(
+    latent: Array,
+    predict: Callable[[Array], Array],
+    *,
+    mx: MlxRuntime,
+    roi: Sequence[int] = DEFAULT_ROI_SIZE,
+    overlap: float = DEFAULT_OVERLAP,
+    sigma_scale: float = DEFAULT_SIGMA_SCALE,
+    mode: str = DEFAULT_MODE,
+    z_scale: int = Z_SCALE,
+) -> Array:
+    """Apply ``predict`` to overlapping latent windows and blend with a Gaussian weight."""
+    holder: list[NDArray[np.float32]] = []
+
+    def make_logits(
+        n: int, c: int, out_dims: tuple[int, ...]
+    ) -> tuple[SlabSink | None, Callable[[int, int, Array], None] | None, NDArray[np.float32]]:
+        arr = np.empty((n, c, *out_dims), dtype=np.float32)
+        holder.append(arr)
+        return _decoded_slab_sink(arr, z_scale), None, arr
+
+    _run_sliding_window_accumulate(
+        latent,
+        predict,
+        mx=mx,
+        roi=roi,
+        overlap=overlap,
+        sigma_scale=sigma_scale,
+        mode=mode,
+        z_scale=z_scale,
+        make_output=make_logits,
+    )
+    decoded = mx.array(holder[0])
     mx.eval(decoded)
     return decoded
 
@@ -216,6 +262,69 @@ def sliding_window_decode_ncdhw(
         mode=mode,
         z_scale=Z_SCALE,
     )
+
+
+def sliding_window_decode_labels_ncdhw(
+    latent: Array,
+    weights: Mapping[str, Array],
+    *,
+    label_id_map: HostArray,
+    constructor: VaeConstructor,
+    mx: MlxRuntime,
+    roi: Sequence[int] = DEFAULT_ROI_SIZE,
+    overlap: float = DEFAULT_OVERLAP,
+    sigma_scale: float = DEFAULT_SIGMA_SCALE,
+    mode: str = DEFAULT_MODE,
+    scale_factor: float | None = None,
+    arithmetic: VaeArithmetic = ops,
+) -> Array:
+    """Decode latents directly to canonical int32 labels slab-by-slab without full logits."""
+    require_ncdhw(latent, name="vae latent")
+    roi_size = _check_roi(roi)
+    scaled = _maybe_scale_latent(latent, scale_factor, mx)
+    lookup_np = np.asarray(label_id_map, dtype=np.int32)
+    lookup_mx = mx.array(lookup_np, dtype=mx.int32)
+
+    def _decode_window(window: Array) -> Array:
+        _post_quant, decoded = decode_vae_ncdhw(
+            window, weights, constructor=constructor, mx=mx, arithmetic=arithmetic
+        )
+        return decoded
+
+    decode_fn = _decode_window if arithmetic is fast_fp32 else mx.compile(_decode_window)
+    spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
+    if _prod(spatial) <= _prod(roi_size):
+        decoded = decode_fn(scaled)
+        indices = mx.argmax(decoded.astype(mx.float32), axis=1, keepdims=True)
+        labels = lookup_mx[indices]
+        mx.eval(labels)
+        return labels
+    adjusted = tuple(min(window, size) for window, size in zip(roi_size, spatial, strict=True))
+    holder: list[NDArray[np.int32]] = []
+
+    def make_labels(
+        n: int, c: int, out_dims: tuple[int, ...]
+    ) -> tuple[SlabSink | None, Callable[[int, int, Array], None] | None, NDArray[np.int32]]:
+        if c != len(lookup_np):
+            raise ValueError(f"mask decode logits must have {len(lookup_np)} channels; got {c}")
+        arr = np.empty((n, 1, *out_dims), dtype=np.int32)
+        holder.append(arr)
+        return None, _decoded_label_mlx_sink(arr, lookup_mx, c, Z_SCALE, mx), arr
+
+    _run_sliding_window_accumulate(
+        scaled,
+        decode_fn,
+        mx=mx,
+        roi=adjusted,
+        overlap=overlap,
+        sigma_scale=sigma_scale,
+        mode=mode,
+        z_scale=Z_SCALE,
+        make_output=make_labels,
+    )
+    labels = mx.array(holder[0], dtype=mx.int32)
+    mx.eval(labels)
+    return labels
 
 
 @lru_cache(maxsize=2)

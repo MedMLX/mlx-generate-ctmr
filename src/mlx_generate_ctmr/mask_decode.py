@@ -21,6 +21,7 @@ from mlx_generate_ctmr.decode import (
     DEFAULT_OVERLAP,
     DEFAULT_ROI_SIZE,
     DEFAULT_SIGMA_SCALE,
+    sliding_window_decode_labels_ncdhw,
     sliding_window_decode_ncdhw,
 )
 from mlx_generate_ctmr.mask_vae import (
@@ -181,10 +182,44 @@ def decode_mask_latent_to_labels_ncdhw(
     return logits, labels
 
 
+def sliding_window_decode_mask_labels_ncdhw(
+    latent: Array,
+    weights: Mapping[str, Array],
+    *,
+    label_id_map: Sequence[int] | HostArray,
+    constructor: VaeConstructor = PRODUCTION_MASK_VAE_CONSTRUCTOR,
+    mx: MlxRuntime,
+    roi: Sequence[int] = DEFAULT_ROI_SIZE,
+    overlap: float = DEFAULT_OVERLAP,
+    sigma_scale: float = DEFAULT_SIGMA_SCALE,
+    mode: str = DEFAULT_MODE,
+    scale_factor: float | None = None,
+) -> Array:
+    """Decode mask latents directly to canonical labels slab-by-slab without holding full logits."""
+    require_ncdhw(latent, name="mask decode latent")
+    lookup = np.asarray(label_id_map, dtype=np.int32)
+    if lookup.shape != (MASK_LOGIT_CHANNELS,):
+        raise ValueError(f"mask label remap must have shape (125,); got {lookup.shape}")
+    return sliding_window_decode_labels_ncdhw(
+        latent,
+        weights,
+        label_id_map=lookup,
+        constructor=constructor,
+        mx=mx,
+        roi=roi,
+        overlap=overlap,
+        sigma_scale=sigma_scale,
+        mode=mode,
+        scale_factor=scale_factor,
+        arithmetic=vae_arithmetic(),
+    )
+
+
 __all__ = [
     "BODY_LABEL",
     "decode_mask_latent_to_labels_ncdhw",
     "decode_mask_logits_to_labels_ncdhw",
     "load_mask_label_id_map",
+    "sliding_window_decode_mask_labels_ncdhw",
     "sliding_window_decode_mask_logits_ncdhw",
 ]

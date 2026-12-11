@@ -300,6 +300,9 @@ def run_image(request: ImageRequest, *, weights_path: PathArg) -> RunResult[str]
     )
 
 
+_STAGE_CACHE_LIMIT = 512 << 20
+
+
 def _execute_image(
     destination: Path,
     directory: Path,
@@ -324,6 +327,7 @@ def _execute_image(
     """
     started = time.perf_counter()
     mx = cast("MlxRuntime", import_mlx())
+    previous_cache_limit = mx.set_cache_limit(_STAGE_CACHE_LIMIT)
     mx.reset_peak_memory()
     try:
         sampled, diffusion_load_s = _sample_owned_image_latent(
@@ -331,6 +335,7 @@ def _execute_image(
             guidance=guidance, guidance_execution=guidance_execution,
             seed=seed, num_inference_steps=num_inference_steps,
         )
+        mx.clear_cache()
         factor = sampled.scale_factor
         load_started = time.perf_counter()
         vae, _ = _load_image_network(directory, config, "vae", mx)
@@ -340,12 +345,15 @@ def _execute_image(
             sampled, vae_weights=vae, vae_constructor=constructor,
             mx=mx, roi=roi, overlap=overlap,
         )
+        mx.clear_cache()
         if result.image.shape != (1, 1, *size) or result.image.dtype != np.int16:
             raise ValueError("image-only output does not match the requested grid/int16 dtype")
         destination.parent.mkdir(parents=True, exist_ok=True)
         write_volume(destination, result.image[0, 0], result.affine, dtype=np.int16)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ModelExecutionError(f"NV-Generate-{config.name} MLX failed: {exc}") from exc
+    finally:
+        mx.set_cache_limit(previous_cache_limit)
     return {
         "outputs": {"image": destination.as_posix()},
         "artifacts": {

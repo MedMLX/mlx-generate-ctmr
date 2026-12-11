@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mlx-generate-ctmr"
-version = "0.8.1"
+version = "0.8.2"
 description = "Generate synthetic 3D CT and MRI on Apple Silicon with NVIDIA NV-Generate and native MLX"
 readme = "README.md"
 classifiers = [
@@ -55,7 +55,7 @@ mlx-generate-ctmr-mr-brain = "mlx_generate_ctmr.medmlx:MR_BRAIN_MODEL"
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.1/README.md"
+Documentation = "https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/README.md"
 Repository = "https://github.com/MedMLX/mlx-generate-ctmr"
 Issues = "https://github.com/MedMLX/mlx-generate-ctmr/issues"
 Weights = "https://huggingface.co/MedMLX/mlx-generate-ctmr"
@@ -118,9 +118,6 @@ ban-relative-imports = "all"
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", ]
-
-[tool.uv.sources]
-medmlx-core = { path = "../medmlx/packages/core", editable = true }
 
 [tool.hatch.build.targets.sdist]
 only-include = [

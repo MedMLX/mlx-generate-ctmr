@@ -95,7 +95,10 @@ from mlx_generate_ctmr.mask_condition import (
     select_canonical_mask_labels_ncdhw,
 )
 from mlx_generate_ctmr.mask_ddpm import PRODUCTION_MASK_LATENT_SHAPE, sample_mask_latent_ncdhw
-from mlx_generate_ctmr.mask_decode import decode_mask_latent_to_labels_ncdhw, load_mask_label_id_map
+from mlx_generate_ctmr.mask_decode import (
+    load_mask_label_id_map,
+    sliding_window_decode_mask_labels_ncdhw,
+)
 from mlx_generate_ctmr.mask_postprocess import postprocess_mask
 from mlx_generate_ctmr.mask_qc import validate_write_and_require_maisi_mask
 from mlx_generate_ctmr.mask_unet import PRODUCTION_MASK_UNET_CONSTRUCTOR
@@ -949,20 +952,25 @@ def _run_from_mask(
         mx = cast("MlxRuntime", import_mlx())
         host = probe_mlx_runtime()
         default_device = mlx_default_device_name(mx)
+        previous_cache_limit = mx.set_cache_limit(512 << 20)
         mx.reset_peak_memory()
-        sampled, diffusion_load_s = _sample_owned_ct_latent(
-            weights_dir, mx, label, spacing_mm, affine=affine, seed=seed, options=options,
-        )
-        scale_factor = sampled.scale_factor
-        load_started = time.perf_counter()
-        vae_weights, _ = _load_ct_network(weights_dir, mx, "vae")
-        mx.eval(*vae_weights.values())
-        vae_load_s = time.perf_counter() - load_started
-        load_s = diffusion_load_s + vae_load_s
-        result = decode_ct_latent_ncdhw(
-            sampled, vae_weights=vae_weights, vae_constructor=vae_ctor,
-            mx=mx, roi=roi, overlap=overlap,
-        )
+        try:
+            sampled, diffusion_load_s = _sample_owned_ct_latent(
+                weights_dir, mx, label, spacing_mm, affine=affine, seed=seed, options=options,
+            )
+            mx.clear_cache()
+            scale_factor = sampled.scale_factor
+            load_started = time.perf_counter()
+            vae_weights, _ = _load_ct_network(weights_dir, mx, "vae")
+            mx.eval(*vae_weights.values())
+            vae_load_s = time.perf_counter() - load_started
+            load_s = diffusion_load_s + vae_load_s
+            result = decode_ct_latent_ncdhw(
+                sampled, vae_weights=vae_weights, vae_constructor=vae_ctor,
+                mx=mx, roi=roi, overlap=overlap,
+            )
+        finally:
+            mx.set_cache_limit(previous_cache_limit)
         export_started = time.perf_counter()
         hu_host = np.asarray(result.hu, dtype=np.float32)
         reference = read_volume(prepared, role="prepared mask", dtype=None)
@@ -1202,21 +1210,25 @@ def _run_paired_mask_stage(
         )
         mx = cast("MlxRuntime", import_mlx())
         label_id_map = load_mask_label_id_map(label_dict_path)
+        previous_cache_limit = mx.set_cache_limit(512 << 20)
         mx.reset_peak_memory()
-        latent, scale_factor = _sample_owned_mask_latent(
-            mask_weights_dir, mx, controls.anatomy_size, options=options, seed=seed,
-        )
-        vae_weights, _ = _load_mask_network(mask_weights_dir, "vae", mx)
-        mx.eval(*vae_weights.values())
-        logits, labels = decode_mask_latent_to_labels_ncdhw(
-            latent, vae_weights, label_id_map=label_id_map, scale_factor=scale_factor,
-            constructor=PRODUCTION_MASK_VAE_CONSTRUCTOR, mx=mx,
-            roi=options.sliding_window_size or DEFAULT_ROI_SIZE,
-            overlap=(DEFAULT_OVERLAP if options.sliding_window_overlap is None
-                     else options.sliding_window_overlap),
-        )
-        mx.eval(logits, labels)
-        del latent, logits
+        try:
+            latent, scale_factor = _sample_owned_mask_latent(
+                mask_weights_dir, mx, controls.anatomy_size, options=options, seed=seed,
+            )
+            mx.clear_cache()
+            vae_weights, _ = _load_mask_network(mask_weights_dir, "vae", mx)
+            mx.eval(*vae_weights.values())
+            labels = sliding_window_decode_mask_labels_ncdhw(
+                latent, vae_weights, label_id_map=label_id_map, scale_factor=scale_factor,
+                constructor=PRODUCTION_MASK_VAE_CONSTRUCTOR, mx=mx,
+                roi=options.sliding_window_size or DEFAULT_ROI_SIZE,
+                overlap=(DEFAULT_OVERLAP if options.sliding_window_overlap is None
+                         else options.sliding_window_overlap),
+            )
+            del latent
+        finally:
+            mx.set_cache_limit(previous_cache_limit)
         raw_labels = np.asarray(labels[0, 0], dtype=np.int16)
         processed_labels = postprocess_mask(
             raw_labels, target_tumor_label=controls.target_tumor_label
