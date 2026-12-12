@@ -39,7 +39,7 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.6,<0.4",
+  "medmlx-core[nifti]>=0.3.7,<0.4",
   # Pin the MLX release used for Apple Silicon inference and reviewer validation.
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
@@ -113,6 +113,9 @@ ban-relative-imports = "all"
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "typing.Any" = { msg = "Use an explicit type or protocol." }
 "typing_extensions.Any" = { msg = "Use an explicit type or protocol." }
+
+[tool.uv.sources]
+medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "f5d85da1dea994d88c6f600edb87d0dc58c750dc", subdirectory = "packages/core" }
 
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]

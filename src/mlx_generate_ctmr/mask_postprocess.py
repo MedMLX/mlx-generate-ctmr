@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import numpy as np
-from medmlx_core.postprocess import keep_largest_component
+from medmlx_core.postprocess import binary_mask_slices, keep_largest_component
 from numpy.typing import NDArray
 from scipy import ndimage as _NDIMAGE
 
@@ -61,67 +61,54 @@ def postprocess_mask(labels: HostArray, *, target_tumor_label: int | None) -> In
 
     if target_tumor_label not in {None, *_TUMOR_HOST}:
         raise ValueError(f"unsupported generated tumor label: {target_tumor_label}")
-    data = np.asarray(labels, dtype=np.int16).copy()
+    data = np.array(labels, dtype=np.int16, order="C", copy=True)
     if data.ndim != 3:
         raise ValueError(f"paired mask postprocess expects 3D labels; got {data.shape}")
     hepatic_vessel = data == 25
     airway = data == 132
 
-    body = _erode(data > 0)
-    body = _keep_largest_binary(body)
-    body_support = _dilate(body)
-    data *= body_support.astype(np.int16)
+    body_support = _dilate(_keep_largest_binary(_erode(data > 0)))
+    data *= body_support
 
     for tumor, host in _TUMOR_HOST.items():
         if tumor == target_tumor_label:
-            data[_close_label(data, tumor)] = tumor
-            data[_close_label(data, tumor)] = tumor
+            _close_label(data, tumor)
+            _close_label(data, tumor)
         else:
             data[data == tumor] = host
 
     if target_tumor_label is not None and target_tumor_label not in {26, 128}:
-        data = suppress_non_largest_components(data, (target_tumor_label,), default_value=200)
-    target_tumor = (
-        np.zeros(data.shape, dtype=bool)
-        if target_tumor_label is None
-        else data == target_tumor_label
-    )
+        _remove_fragments(data, (target_tumor_label,), default_value=200)
+    target_tumor = None if target_tumor_label is None else data == target_tumor_label
     organs = (
         _GENERAL_SINGLE_COMPONENT_LABELS
         if target_tumor_label != 128
         else _GENERAL_SINGLE_COMPONENT_LABELS[:18]
     )
-    before_components = data.copy()
-    data = suppress_non_largest_components(
-        data,
-        organs,
-        default_value=200,
-    )
-    organ_remove_mask = before_components != data
+    removed = np.zeros(data.shape, dtype=bool) if target_tumor_label in {23, 26, 27} else None
+    _remove_fragments(data, organs, default_value=200, removed=removed)
 
-    intestinal = np.isin(data, (12, 13, 19, 62))
-    intestinal = _keep_largest_binary(intestinal)
-    intestinal_remove = np.logical_and(np.isin(data, (19, 62)), ~intestinal)
+    bowel = (data == 19) | (data == 62)
+    intestinal = _keep_largest_binary(bowel | (data == 12) | (data == 13))
+    intestinal_remove = bowel & ~intestinal
     data[intestinal_remove] = 200
+    del bowel, intestinal
 
     for organ in organs:
-        data[_close_label(data, organ)] = organ
+        _close_label(data, organ)
 
     retained_hepatic_mass = body_support
-    if target_tumor_label == 26 and target_tumor.any():
-        target_tumor, retained_hepatic_mass = _refine_hepatic(
-            data,
-            target_tumor,
-            organ_remove_mask,
-            intestinal_remove,
-        )
-
-    if target_tumor_label in {23, 27} and target_tumor.any():
-        _refine_other_tumor(data, target_tumor_label, organ_remove_mask)
+    if removed is not None and target_tumor is not None and target_tumor.any():
+        if target_tumor_label == 26:
+            target_tumor, retained_hepatic_mass = _refine_hepatic(
+                data, target_tumor, removed, intestinal_remove,
+            )
+        elif target_tumor_label in {23, 27}:
+            _refine_other_tumor(data, target_tumor_label, removed)
     # Restoration must not resurrect components rejected by the cleanup above.
     data[hepatic_vessel & retained_hepatic_mass & body_support] = 1
     data[airway & body_support] = 132
-    if target_tumor_label is not None:
+    if target_tumor_label is not None and target_tumor is not None:
         data[target_tumor] = target_tumor_label
     return data
 
@@ -133,23 +120,20 @@ def _refine_hepatic(
     intestinal_remove: BoolArray,
 ) -> tuple[BoolArray, BoolArray]:
     """Refine the liver, vessel, and hepatic-tumor support in place."""
-    data[_fill_removed(data, 1, intestinal_remove)] = 1
-    data[_fill_removed(data, 1, intestinal_remove)] = 1
-    data[_fill_removed(data, 3, organ_remove_mask)] = 3
-    data[_fill_removed(data, 3, organ_remove_mask)] = 3
-    dilated_tumor = _dilate(_dilate(data == 26))
-    data[_fill_removed(data, 26, dilated_tumor & organ_remove_mask)] = 26
+    for _ in range(2):
+        _fill_removed(data, 1, intestinal_remove)
+    for _ in range(2):
+        _fill_removed(data, 3, organ_remove_mask)
+    # The two-step dilation is already a subset of the three-step one.
+    _fill_removed(data, 26, organ_remove_mask, radius=2)
     # These labels are mutually exclusive in one label map, so ``> 1`` is
     # unreachable. Use ``> 0`` to build the liver-vessel-tumor union LCC.
-    hepatic_mass = (
-        (data == 26).astype(np.int8) + (data == 25).astype(np.int8) + (data == 1).astype(np.int8)
-    ) > 0
+    hepatic_mass = (data == 26) | (data == 25) | (data == 1)
     retained_hepatic_mass = _keep_largest_binary(hepatic_mass)
     data[hepatic_mass & ~retained_hepatic_mass] = 200
     target_tumor &= retained_hepatic_mass
-    data[_close_label(data, 1)] = 1
-    data[_close_label(data, 1)] = 1
-    data[_close_label(data, 1)] = 1
+    for _ in range(3):
+        _close_label(data, 1)
     return target_tumor, retained_hepatic_mass
 
 
@@ -168,13 +152,15 @@ def _refine_other_tumor(data: IntArray, target: int, removed: BoolArray) -> None
         mode = int(values[np.argmax(counts)])
         if mode in (28, 29, 30, 31, 32):
             dilated = _dilate(dilated)
-            data[_fill_removed(data, mode, dilated & (data != target))] = mode
+            _fill_removed(data, mode, dilated & (data != target))
     dilated = _dilate(dilated)
-    data[_fill_removed(data, target, dilated & removed)] = target
+    # The neighbor fill excludes the tumor. Its dilation is still valid
+    # and reaches at most three voxels from it.
+    data[dilated & removed] = target
     if target == 23:
         for organ in (28, 29, 30, 31, 32):
             for _ in range(3):
-                data[_close_label(data, organ)] = organ
+                _close_label(data, organ)
 
 
 def suppress_non_largest_components[Scalar: np.generic](
@@ -186,17 +172,23 @@ def suppress_non_largest_components[Scalar: np.generic](
     """Replace every non-largest 26-connected component of each target label."""
 
     result = labels.copy()
-    for target in target_labels:
-        components, count = _NDIMAGE.label(
-            result == target,
-            structure=_CONNECTIVITY_26,
-        )
-        if count <= 1:
-            continue
-        sizes = np.bincount(components.ravel())
-        largest = int(np.argmax(sizes[1:]) + 1)
-        result[(components != 0) & (components != largest)] = default_value
+    _remove_fragments(result, target_labels, default_value=default_value)
     return result
+
+
+def _remove_fragments[Scalar: np.generic](
+    labels: NDArray[Scalar], target_labels: Sequence[int], *, default_value: int,
+    removed: BoolArray | None = None,
+) -> None:
+    """Replace fragments in place, recording the removed voxels for tumor refinement."""
+    for target in target_labels:
+        mask = labels == target
+        if not mask.any():
+            continue
+        mask &= ~_keep_largest_binary(mask)
+        labels[mask] = default_value
+        if removed is not None:
+            removed |= mask
 
 
 def _keep_largest_binary(mask: BoolArray) -> BoolArray:
@@ -214,20 +206,39 @@ def _erode(mask: BoolArray) -> BoolArray:
     return _NDIMAGE.binary_erosion(mask, structure=_CONNECTIVITY_26, border_value=0)
 
 
-def _close_label(labels: HostArray, target: int) -> BoolArray:
-    """Close a target label with two dilation-erosion passes."""
+def _region(mask: BoolArray, radius: int) -> tuple[slice, ...] | None:
+    """Include every voxel reachable by the requested number of dilations."""
+    bounds = binary_mask_slices(mask)
+    if bounds is None:
+        return None
+    return tuple(slice(max(0, s.start - radius), s.stop + radius) for s in bounds)
+
+
+def _close_label(labels: IntArray, target: int) -> None:
+    """Add the two-pass closing to this label without removing boundary voxels."""
     mask = labels == target
+    region = _region(mask, 1)
+    if region is None:
+        return
+    # A dilation reaches one voxel beyond the box. The following erosion
+    # cannot extend it, so the same halo covers both passes.
+    mask = mask[region]
     for _ in range(2):
         mask = _erode(_dilate(mask))
-    return mask
+    labels[region][mask] = target
 
 
-def _fill_removed(labels: HostArray, target: int, removed: BoolArray) -> BoolArray:
-    """Find removed voxels within three dilations of a target label."""
+def _fill_removed(labels: IntArray, target: int, removed: BoolArray, *, radius: int = 3) -> None:
+    """Restore removed voxels reached by dilating this label."""
+    if not removed.any():
+        return
     mask = labels == target
-    for _ in range(3):
-        mask = _dilate(mask)
-    return mask & removed
+    region = _region(mask, radius)
+    if region is not None:
+        expanded = _NDIMAGE.binary_dilation(
+            mask[region], structure=_CONNECTIVITY_26, iterations=radius, border_value=0,
+        )
+        labels[region][expanded & removed[region]] = target
 
 
 __all__ = ["postprocess_mask", "suppress_non_largest_components"]
