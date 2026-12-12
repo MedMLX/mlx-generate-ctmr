@@ -72,19 +72,17 @@ def gaussian_importance_ncdhw(
 
 
 def _decoded_label_mlx_sink(
-    output: NDArray[np.int32], lookup_mx: Array, c_channels: int, scale: int, mx: MlxRuntime
+    output: NDArray[np.int32], lookup_mx: Array, c_channels: int, mx: MlxRuntime
 ) -> Callable[[int, int, Array], None]:
     """Argmax finalized slabs on Metal via lookup table without exporting logits to host."""
-    n, _, d, h, w = output.shape
-    grid = output.reshape(n, d // scale, scale, h // scale, scale, w // scale, scale)
+    n = output.shape[0]
 
     def write(_image: int, first: int, values: Array) -> None:
         _, depth, height, width = values.shape
-        blocks = mx.reshape(values, (n, c_channels, scale, scale, scale, depth, height, width))
-        class_idx = mx.transpose(mx.argmax(blocks, axis=1), (0, 4, 1, 5, 2, 6, 3))
-        labels = lookup_mx[class_idx]
+        scores = mx.reshape(values, (n, c_channels, depth, height, width))
+        labels = lookup_mx[mx.argmax(scores, axis=1)]
         mx.eval(labels)
-        grid[:, first : first + depth] = np.asarray(labels, dtype=np.int32)
+        output[:, 0, first : first + depth] = np.asarray(labels, dtype=np.int32)
 
     return write
 
@@ -124,6 +122,12 @@ def _run_sliding_window_accumulate(
     out_dims = tuple(int(size) * z_scale for size in latent.shape[2:])
     result_obj: object = None
     slab: MlxSlabAccumulator | None = None
+    expanded = False
+
+    def scale_slices(parts: Sequence[slice]) -> tuple[slice, ...]:
+        """Map half-open latent cell intervals to their decoded voxels."""
+        return tuple(slice(s.start * z_scale, s.stop * z_scale) for s in parts)
+
     for window in windows:
         pred = predict(padded[(slice(None), slice(None), *window)])
         require_ncdhw(pred, name="sliding-window prediction")
@@ -131,19 +135,34 @@ def _run_sliding_window_accumulate(
         if slab is None:
             n, c = int(pred.shape[0]), int(pred.shape[1])
             host_sink, mlx_sink, result_obj = make_output(n, c, out_dims)
+            expanded = mlx_sink is not None
+            if expanded:
+                # Preserve NCDHW logits and expand only the shared Gaussian.
+                # Transposing 125 score maps makes a second 4.4 GiB window.
+                for axis in (2, 3, 4):
+                    weights = mx.repeat(weights, z_scale, axis=axis)
             slab = MlxSlabAccumulator(
-                spatial,
-                roi_size,
-                crop,
-                n * c * z_scale**3,
+                tuple(v * z_scale for v in spatial) if expanded else spatial,
+                tuple(v * z_scale for v in roi_size) if expanded else roi_size,
+                scale_slices(crop) if expanded else crop,
+                n * c if expanded else n * c * z_scale**3,
                 weights[0, 0],
                 host_sink,
                 mlx_sink=mlx_sink,
             )
-        blocks = _decoded_blocks(pred, roi_size, z_scale, mx)
-        channels = mx.reshape(mx.transpose(blocks, (0, 1, 3, 5, 7, 2, 4, 6)), (-1, *roi_size))
-        slab.add(0, window, channels * weights[0, 0])
-        del channels, blocks, pred
+        if expanded:
+            window = scale_slices(window)
+            channels = mx.reshape(pred, (-1, *weights.shape[2:]))
+        else:
+            blocks = _decoded_blocks(pred, roi_size, z_scale, mx)
+            channels = mx.reshape(mx.transpose(blocks, (0, 1, 3, 5, 7, 2, 4, 6)), (-1, *roi_size))
+            del blocks
+        weighted = channels * weights[0, 0]
+        # Drop the window's references before evaluating the accumulator
+        # so MLX can reuse each buffer as its last consumer runs.
+        del channels, pred
+        slab.add(0, window, weighted)
+        del weighted
     if slab is None or result_obj is None:
         raise ValueError("sliding window produced no patches")
     slab.finish()
@@ -309,7 +328,7 @@ def sliding_window_decode_labels_ncdhw(
             raise ValueError(f"mask decode logits must have {len(lookup_np)} channels; got {c}")
         arr = np.empty((n, 1, *out_dims), dtype=np.int32)
         holder.append(arr)
-        return None, _decoded_label_mlx_sink(arr, lookup_mx, c, Z_SCALE, mx), arr
+        return None, _decoded_label_mlx_sink(arr, lookup_mx, c, mx), arr
 
     _run_sliding_window_accumulate(
         scaled,

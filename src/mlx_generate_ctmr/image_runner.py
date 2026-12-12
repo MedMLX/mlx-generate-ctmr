@@ -111,7 +111,8 @@ def _sample_owned_image_latent(
     num_inference_steps: int,
 ) -> tuple[ImageLatent, float]:
     """Own diffusion dictionaries and closures only until the final latent is evaluated."""
-    from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
+    from mlx_generate_ctmr.fast_fp32 import drop_packed_weights, prepare_unet_weights
+    from mlx_generate_ctmr.precision import active_precision
 
     started = time.perf_counter()
     unet, factor = _load_image_network(directory, config, "unet", mx)
@@ -122,14 +123,18 @@ def _sample_owned_image_latent(
         )
     mx.eval(*unet.values())
     loaded = time.perf_counter() - started
-    sampled = sample_image_latent_ncdhw(
-        size, spacing, configuration=config.name, modality=modality,
-        guidance_scale=guidance, guidance_execution=guidance_execution,
-        seed=seed, num_inference_steps=num_inference_steps,
-        scale_factor=factor, mx=mx, unet_weights=unet,
-        unet_constructor=PRODUCTION_UNET_CONSTRUCTOR,
-    )
-    drop_packed_weights(unet.values())
+    try:
+        if active_precision() == "fast-fp32":
+            prepare_unet_weights(unet, mx)
+        sampled = sample_image_latent_ncdhw(
+            size, spacing, configuration=config.name, modality=modality,
+            guidance_scale=guidance, guidance_execution=guidance_execution,
+            seed=seed, num_inference_steps=num_inference_steps,
+            scale_factor=factor, mx=mx, unet_weights=unet,
+            unet_constructor=PRODUCTION_UNET_CONSTRUCTOR,
+        )
+    finally:
+        drop_packed_weights(unet.values())
     return sampled, loaded
 
 

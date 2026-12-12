@@ -141,6 +141,23 @@ def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime) -> Array:
     return packed
 
 
+def prepare_unet_weights(weights: Mapping[str, Array], mx: MlxRuntime) -> None:
+    """Materialize the fixed NAX filters before tracing a repeated diffusion step.
+
+    Packing inside the compiled function repeats the split-FP16 conversion
+    at each timestep. Evaluate one filter at a time to release its temporaries.
+    """
+    if not _nax_available(mx):
+        return
+    for name, weight in weights.items():
+        if tuple(weight.shape[2:]) != (3, 3, 3):
+            continue
+        upsample = name.endswith(
+            (".upsampler.postconv.conv.weight", ".upsampler.conv1.conv.weight")
+        )
+        mx.eval(_pack(weight, upsample=upsample, mx=mx))
+
+
 def drop_packed_weights(weights: Iterable[Array]) -> None:
     """Forget the packed copies of ``weights``; a later use packs them again."""
     ids = {id(weight) for weight in weights}

@@ -1756,7 +1756,7 @@ def _sample_owned_mask_latent(
     weights_dir: Path, mx: MlxRuntime, anatomy_size: HostArray, *, options: _Options, seed: int
 ) -> tuple[Array, float]:
     """Own mask diffusion weights through evaluated sampling, then release their packing."""
-    from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
+    from mlx_generate_ctmr.fast_fp32 import drop_packed_weights, prepare_unet_weights
 
     unet, factor = _load_mask_network(weights_dir, "unet", mx)
     if factor is None:
@@ -1766,14 +1766,19 @@ def _sample_owned_mask_latent(
             hint=_MASK_WEIGHTS_HINT,
         )
     mx.eval(*unet.values())
-    latent = sample_mask_latent_ncdhw(
-        anatomy_size=anatomy_size, unet_weights=unet, constructor=_MASK_UNET_CONSTRUCTOR,
-        mx=mx, num_inference_steps=options.mask_generation_num_inference_steps or 1000,
-        latent_shape=_MASK_LATENT_SHAPE, seed=seed,
-    )
-    mx.eval(latent)
-    drop_packed_weights(unet.values())
-    return latent, factor
+    try:
+        if active_precision() == "fast-fp32":
+            prepare_unet_weights(unet, mx)
+        latent = sample_mask_latent_ncdhw(
+            anatomy_size=anatomy_size, unet_weights=unet, constructor=_MASK_UNET_CONSTRUCTOR,
+            mx=mx, num_inference_steps=options.mask_generation_num_inference_steps or 1000,
+            latent_shape=_MASK_LATENT_SHAPE, seed=seed,
+        )
+        mx.eval(latent)
+        return latent, factor
+    finally:
+        # Release before decoding, even when a traceback still holds the UNet.
+        drop_packed_weights(unet.values())
 
 
 def _load_mask_network(

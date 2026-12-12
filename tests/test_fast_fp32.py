@@ -253,6 +253,46 @@ def test_vae_residual_slabs_preserve_full_volume(
     np.testing.assert_array_equal(result(), reference)
 
 
+@pytest.mark.parametrize("upsampler", ["postconv", "conv1"])
+def test_compiled_unet_convolutions_preserve_eager_results(
+    metal: MlxRuntime, upsampler: str
+) -> None:
+    """Prepared regular and folded upsampling filters must work on successive steps."""
+    from medmlx_core.nax_conv import nax_available
+
+    from mlx_generate_ctmr import fast_fp32
+
+    if not nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
+        pytest.skip("NAX convolution needs an M5-class GPU")
+    rng = np.random.default_rng(33)
+
+    def values(*shape: int) -> Array:
+        return metal.array((0.1 * rng.standard_normal(shape)).astype(np.float32))
+
+    regular, folded = (values(32, 32, 3, 3, 3) for _ in range(2))
+    bias = values(32)
+    weights = {
+        "conv_in.conv.weight": regular,
+        "conv_in.conv.bias": bias,
+        f"up_blocks.0.upsampler.{upsampler}.conv.weight": folded,
+    }
+
+    def step(x: Array) -> Array:
+        h = fast_fp32.conv3d_ncdhw(x, regular, bias, padding=1, mx=metal)
+        return fast_fp32.norm_conv3d_ncdhw(
+            h, folded, bias, norm=None, num_groups=1, eps=0.0,
+            apply_silu=False, upsample=True, mx=metal,
+        )
+
+    inputs = [values(1, 32, 4, 8, 8) for _ in range(2)]
+    expected = [np.asarray(step(x), dtype=np.float32) for x in inputs]
+    fast_fp32.drop_packed_weights(weights.values())
+    fast_fp32.prepare_unet_weights(weights, metal)
+    compiled = metal.compile(step)
+    for x, result in zip(inputs, expected, strict=True):
+        np.testing.assert_array_equal(np.asarray(compiled(x), dtype=np.float32), result)
+
+
 def test_unet_fits_single_slab_and_disable_env_attention(
     metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:

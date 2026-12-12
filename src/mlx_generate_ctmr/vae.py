@@ -195,7 +195,7 @@ def vae_upsample_ncdhw(
     """MaisiUpsample: either ConvTranspose3d or trilinear x2 then k=3 conv."""
 
     if use_convtranspose:
-        return split_conv_transpose3d_ncdhw(
+        expanded = split_conv_transpose3d_ncdhw(
             array,
             _need(weights, f"{prefix}.conv.conv.conv.weight"),
             _need(weights, f"{prefix}.conv.conv.conv.bias"),
@@ -206,6 +206,8 @@ def vae_upsample_ncdhw(
             dim_split=dim_split,
             mx=mx,
         )
+        # Materialize the transposed grid once for all following convolution slabs.
+        return mx.contiguous(expanded)
 
     if arithmetic is fast_fp32:
         return fast_fp32.trilinear_conv3d_ncdhw(
