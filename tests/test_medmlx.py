@@ -29,6 +29,26 @@ if TYPE_CHECKING:
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "darwin-arm64"
 
 
+@pytest.mark.parametrize("model", [medmlx.CT_MODEL, medmlx.MR_MODEL, medmlx.MR_BRAIN_MODEL])
+def test_describe_example_uses_managed_weights(
+    model: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each example must pass request validation with only the managed assets."""
+    import medmlx_core.weights as managed_weights
+
+    def download(model_id: str) -> Path:
+        raise FileNotFoundError(model_id)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(managed_weights, "weights_dir", download)
+    example = cast(dict[str, object], model["example_arguments"])
+    if model is medmlx.CT_MODEL:
+        # Without size controls, paired CT requires a separate mask archive.
+        assert example.get("anatomy_size")
+    with pytest.raises(FileNotFoundError, match=str(model["id"])):
+        cast("Callable[..., object]", medmlx.run)(model=model["id"], **example)
+
+
 @pytest.mark.parametrize(
     ("runner", "controls", "existing"),
     [

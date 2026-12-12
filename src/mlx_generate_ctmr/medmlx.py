@@ -159,8 +159,13 @@ CT_MODEL: Final[dict[str, object]] = {
     "labels": {str(item.value): item.name for item in MAISI_LABELS if item.value != 0},
     # README: fast-fp32 CT from-mask at 256³; convert the recorded GiB to decimal GB.
     "peak_memory_gb": 10.8 * 1024**3 / 1e9,
+    "example_arguments": {
+        "output_dir": "synthetic_ct",
+        "anatomy": ["pancreas"],
+        "anatomy_size": {"pancreas": 0.3},
+    },
 }
-MR_MODEL: Final[dict[str, str | float]] = {
+MR_MODEL: Final[dict[str, object]] = {
     "id": "mlx-generate-ctmr-mr",
     "label": "NV-Generate MR",
     "task": "generation",
@@ -172,8 +177,11 @@ MR_MODEL: Final[dict[str, str | float]] = {
     ),
     # README: default MR at 128x256x256; GiB to decimal GB.
     "peak_memory_gb": 8.1 * 1024**3 / 1e9,
+    "example_arguments": {
+        "output_dir": "synthetic_mr",
+    },
 }
-MR_BRAIN_MODEL: Final[dict[str, str | float]] = {
+MR_BRAIN_MODEL: Final[dict[str, object]] = {
     "id": "mlx-generate-ctmr-mr-brain",
     "label": "NV-Generate MR-Brain",
     "task": "generation",
@@ -184,6 +192,10 @@ MR_BRAIN_MODEL: Final[dict[str, str | float]] = {
     ),
     # README: fast-fp32 guided MR-Brain at 256x256x128; GiB to decimal GB.
     "peak_memory_gb": 8.1 * 1024**3 / 1e9,
+    "example_arguments": {
+        "output_dir": "synthetic_mr_brain",
+        "modality": "mri_t2",
+    },
 }
 
 type _PathArg = str | PathLike[str]
@@ -312,8 +324,10 @@ def run(
             ``model.safetensors`` with ``vae.``/``unet.`` tensor prefixes
             (also ``controlnet.`` for CT). The UNet must include ``scale_factor``.
             Conversion receipts are not required.
-        modality: Supported modality name or index for the configuration; ``None``
-            selects its default (T1 for MR).
+        modality: Modality name or integer index. CT uses "ct". General MR accepts
+            "mri" or "mri_t1". MR-Brain accepts "mri_t1", "mri_t2", "mri_flair",
+            "mri_mra" or "mri_swi", each with an optional "_skull_stripped" suffix.
+            Both MR configurations default to "mri_t1".
         output_size: Requested three-axis voxel shape for CT paired or MR generation.
             CT from-mask takes its shape from the mask and rejects this argument.
         spacing_mm: Requested voxel spacing in mm for CT paired or MR generation.
@@ -325,7 +339,9 @@ def run(
         anatomy: Canonical MAISI names to retain in CT paired output; required for
             paired mode and rejected for from-mask and MR.
         anatomy_size: CT paired size controls keyed by selected anatomy, with scales
-            0..1 or -1; a nonempty mapping selects learned mask generation.
+            0..1 or -1. A nonempty mapping selects learned mask generation with
+            the managed weights. Without it, paired CT needs a separate mask
+            archive supplied via mask_database_path and mask_directory.
             Unspecified slots, including tumors, come from the selected source
             database row, so a mask can contain a tumor that was not requested.
         mask_weights_path: Native mask UNet and VAE directory for learned paired CT.
