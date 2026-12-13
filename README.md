@@ -2,21 +2,21 @@
 
 # MLX-Generate-CTMR
 
-Generate synthetic 3D CT and MRI on Apple Silicon with NVIDIA NV-Generate and native MLX.
+Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 
-[![PyPI](https://img.shields.io/pypi/v/mlx-generate-ctmr?color=555555)](https://pypi.org/project/mlx-generate-ctmr/)
-[![Python](https://img.shields.io/pypi/pyversions/mlx-generate-ctmr?color=555555)](https://pypi.org/project/mlx-generate-ctmr/)
+[![PyPI](https://img.shields.io/pypi/v/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
+[![Python](https://img.shields.io/pypi/pyversions/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-generate-ctmr.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/mlx-generate-ctmr)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/mlx-generate-ctmr)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
+
+<a href="https://medmlx.org/models/mlx-generate-ctmr/"><img src="https://raw.githubusercontent.com/MedMLX/mlx-generate-ctmr/main/docs/example.png" alt="Synthetic axial CT of the abdomen, liver and chest, and synthetic T1, T2 and FLAIR brain MR" width="100%"></a>
+
+<sub>Synthetic CT generated with paired masks (top) and synthetic T1, T2 and FLAIR brain MRI (bottom).</sub>
 
 [Model guide](https://medmlx.org/models/mlx-generate-ctmr/) · [Weights](https://huggingface.co/MedMLX/mlx-generate-ctmr) · [Original model](https://github.com/NVIDIA-Medtech/NV-Generate-CTMR)
-
-<img src="https://raw.githubusercontent.com/MedMLX/mlx-generate-ctmr/main/docs/example.png" alt="Synthetic axial CT of the abdomen, liver and chest, and synthetic T1, T2 and FLAIR brain MR" width="100%">
-
-<sub>Synthetic CT, each generated with its label mask, and MR-Brain in three contrasts; no patient data.</sub>
 
 </div>
 
@@ -26,9 +26,9 @@ Generate synthetic 3D CT and MRI on Apple Silicon with NVIDIA NV-Generate and na
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-generate-ctmr-ct` | 1.9 GB | 7.6 GiB (M5 Max, source), 10.8 GiB (v0.8.1) | 256³ CT from a mask, ControlNet + four-window decode |
-| `mlx-generate-ctmr-mr-brain` | 806 MB | 8.1 GiB | 256×256×128 MR-Brain, guided batch 2 |
-| `mlx-generate-ctmr-mr` | 806 MB | 8.1 GiB | 128×256×256 general MR |
+| `mlx-generate-ctmr-ct` | 1.9 GB | 18.0 GB | 256³ paired CT and labels; 8.1 GB for CT from a mask |
+| `mlx-generate-ctmr-mr-brain` | 806 MB | 8.7 GB | 256×256×128 MR-Brain, guided batch 2 |
+| `mlx-generate-ctmr-mr` | 806 MB | 8.7 GB | 128×256×256 general MR |
 
 The [technical notes](https://github.com/MedMLX/mlx-generate-ctmr/blob/main/docs/technical.md)
 give the precision and settings of these measurements.

@@ -34,7 +34,7 @@ from medmlx_core.maisi import (
     maisi_label,
     validate_maisi_geometry,
 )
-from numpy.typing import NDArray
+from medmlx_core.postprocess import binary_mask_slices
 from scipy import ndimage as _NDIMAGE
 
 from mlx_generate_ctmr._arrays import HostArray
@@ -517,13 +517,12 @@ def _location_check(
     canonical = vocabulary.labels
     if canonical is None:
         return _fail("anatomy_location", "blocked by invalid vocabulary")
-    foreground = canonical != 0
-    if not np.any(foreground):
+    bounds = binary_mask_slices(canonical != 0)
+    if bounds is None:
         return _fail("anatomy_location", "blocked by empty foreground")
     # RAS axes: index 0 grows toward the patient's right, index 2 toward superior,
     # so "left" labels must have a smaller axis-0 centroid than the body midpoint.
-    body_bounds = _bounds(foreground)
-    body_midpoint = (body_bounds[0] + body_bounds[1]) / 2.0
+    body_midpoint = np.array([(s.start + s.stop - 1) / 2 for s in bounds])
     failures: list[dict[str, object]] = []
     applied = 0
     for label in requested_anatomy:
@@ -671,12 +670,6 @@ def _location_matches(
     if expectation == "inferior_to_midline":
         return bool(float(centroid[2]) < float(body_midpoint[2]))
     return False
-
-
-def _bounds(mask: HostArray) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-    """Return the minimum and maximum occupied voxel indices."""
-    points = np.argwhere(mask)
-    return points.min(axis=0), points.max(axis=0)
 
 
 def _touches_volume_edge(mask: HostArray) -> bool:

@@ -114,13 +114,13 @@ ban-relative-imports = "all"
 "typing.Any" = { msg = "Use an explicit type or protocol." }
 "typing_extensions.Any" = { msg = "Use an explicit type or protocol." }
 
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "f5d85da1dea994d88c6f600edb87d0dc58c750dc", subdirectory = "packages/core" }
-
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", ]
+
+[tool.uv.sources]
+medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3", subdirectory = "packages/core" }
 
 [tool.hatch.build.targets.sdist]
 only-include = [

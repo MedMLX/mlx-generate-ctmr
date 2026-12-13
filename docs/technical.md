@@ -5,7 +5,7 @@
 On an M5 Max, the peak MLX allocation fell from **9.33 to 7.56 GiB** during
 VAE decoding. Median decode time increased by 1.11 s. The released v0.8.1
 decoder and the initial cleanup that shared the window-placement code both
-peaked at 9.33 GiB on this input. The earlier release measurement was 10.8 GiB.
+peaked at 9.33 GiB on this input.
 
 | Stage or measurement | v0.8.1 | Depth-slab decoder |
 | --- | ---: | ---: |
@@ -37,6 +37,41 @@ The 96.9% paired ratios were 0.798–0.810 for the decode allocation and
 Every run produced byte-identical compressed CT and label NIfTI files. When
 both decoders received the same saved 30-step latent, all 16,777,216 decoded
 FP32 voxels matched bit for bit before intensity conversion.
+
+## Paired CT: learned-mask decoding
+
+The mask autoencoder upsamples with ConvTranspose3d (kernel 3, stride 2, padding 1,
+output padding 1). MLX 0.32.5 evaluates this configuration by unfolding all 27 taps
+over the zero-dilated output grid. For the 64-channel input of the last upsample in
+one 48×48×64 latent window (96×96×128 voxels), that unfold peaked at 63.3 GiB to
+produce a 2.25 GiB output. The fast path now computes each of the eight output
+parities as a stride-1 convolution with its one or two taps per axis and writes it
+into a preallocated output. Each decode window also releases its decoded logits and
+their reordered copy before the blending accumulator evaluates.
+
+| Measurement | Unfold | Phase convolutions |
+| --- | ---: | ---: |
+| Last upsample, one window: peak MLX allocation (GiB) | 63.3 | 3.4 |
+| Last upsample, one window (s) | 1.73 | 0.18 |
+| 256³ mask decode: peak MLX allocation (GiB) | 69.5 | 16.7 |
+| 256³ mask decode (s) | 17.7 | 7.2 |
+
+A complete paired run (two anatomy entries, one size control, seed 0, 1000 mask
+steps, 30 CT steps, intensity QC off) took 243 s. Its mask stage peaked at 18.0 GB,
+the CT stage at 8.1 GB, and the process footprint at 20.1 GB.
+
+The phase route reorders float32 sums. On the released weights with a standard
+normal input, its outputs differed from the unfold by at most 2.6e-6 at magnitudes
+up to 2.2, and on a 32³ output corner it was closer to a float64 reference than the
+unfold (maximum error 1.25e-6 against 1.68e-6). It matches Torch's ConvTranspose3d
+within rtol 1e-5 and atol 1e-6. Decoding the same random 64³ latent changed 6 of
+16,777,216 labels. The `source-fp32` path keeps the unfold.
+
+The upsample comparison used six alternating fresh-process pairs at a smaller input
+(48×48×64 voxels, 64 channels): warm time fell to 0.138–0.142 of the unfold (97%
+interval) and peak process footprint growth from 8,101 to 619 MB. The other figures
+are single M5 Max (128 GB) runs with MLX 0.32.5, the released mask weights and the
+default `fast-fp32` precision.
 
 ## Released MRI measurements
 

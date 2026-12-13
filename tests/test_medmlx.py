@@ -227,3 +227,18 @@ def test_from_mask_end_to_end_on_metal(tiny_ct: Path, tmp_path: Path, metal: Mlx
         assert item.get("grid_of") is None
     repeat = read_volume(second["outputs"]["image"], role="repeat", dtype=None).data
     np.testing.assert_array_equal(data, repeat, err_msg="the same seed must reproduce the same CT")
+
+
+def test_ct_label_pair_uses_absolute_millimeter_tolerance(tmp_path: Path) -> None:
+    image, mask = tmp_path / "ct.nii", tmp_path / "labels.nii"
+    affine = np.eye(4)
+    affine[0, 3] = 500.0
+    ct = np.arange(8, dtype=np.int16).reshape((2, 2, 2))
+    labels = np.ones(ct.shape, dtype=np.uint8)
+    write_volume(image, ct, affine, dtype=np.int16)
+    write_volume(mask, labels, affine, dtype=np.uint8)
+    assert medmlx.validate_output_pair(image, mask)["labels"] == [1]
+    affine[0, 3] += 0.004
+    write_volume(mask, labels, affine, dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="affine"):
+        medmlx.validate_output_pair(image, mask)

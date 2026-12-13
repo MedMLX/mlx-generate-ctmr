@@ -39,6 +39,7 @@ from medmlx_core.errors import (
     MissingDependencyError,
     ModelExecutionError,
 )
+from medmlx_core.geometry import same_grid
 from medmlx_core.maisi import (
     MAISI_LABELS,
     NV_GENERATE_CT_SIZE_CONTROL_PATHOLOGIES,
@@ -157,8 +158,9 @@ CT_MODEL: Final[dict[str, object]] = {
     ),
     # The names output_label_table writes for the label maps.
     "labels": {str(item.value): item.name for item in MAISI_LABELS if item.value != 0},
-    # README: fast-fp32 CT from-mask at 256³; convert the recorded GiB to decimal GB.
-    "peak_memory_gb": 10.8 * 1024**3 / 1e9,
+    # README: fast-fp32 paired run at 256³ (learned-mask decoding is the highest stage;
+    # CT from a mask peaks at 8.1 GB), in decimal GB.
+    "peak_memory_gb": 18.0,
     "example_arguments": {
         "output_dir": "synthetic_ct",
         "anatomy": ["pancreas"],
@@ -1607,12 +1609,8 @@ def validate_output_pair(image_path: Path, label_path: Path) -> PairFacts:
         label = read_volume(label_path, role="MAISI label output", dtype=None)
     except InvalidInputError as exc:
         raise RuntimeError(str(exc)) from exc
-    if image_shape != label.data.shape:
-        raise RuntimeError(
-            f"NV-Generate-CT/label shape mismatch: image={image_shape}, label={label.data.shape}"
-        )
-    if not np.allclose(image_affine, label.affine, atol=1e-4):
-        raise RuntimeError("NV-Generate-CT and label do not share the same NIfTI affine")
+    if not same_grid(image_shape, image_affine, label.data.shape, label.affine, atol_mm=1e-4):
+        raise RuntimeError("NV-Generate-CT and label must share shape and NIfTI affine")
     label_data: HostArray = label.data
     if not np.issubdtype(label_data.dtype, np.integer):
         if not np.issubdtype(label_data.dtype, np.floating):

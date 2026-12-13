@@ -16,7 +16,12 @@ if TYPE_CHECKING:
 from collections.abc import Mapping
 
 from medmlx_core import ops
-from medmlx_core.layout import require_ncdhw
+from medmlx_core.layout import (
+    conv_transpose3d_weight_to_mlx,
+    require_ncdhw,
+    to_ncdhw,
+    to_ndhwc,
+)
 from medmlx_core.ops import (
     group_norm_ncdhw,
     pad_spatial_trailing_ncdhw,
@@ -194,6 +199,13 @@ def vae_upsample_ncdhw(
 ) -> Array:
     """MaisiUpsample: either ConvTranspose3d or trilinear x2 then k=3 conv."""
 
+    if use_convtranspose and arithmetic is fast_fp32:
+        return _phase_conv_transpose3d_ncdhw(
+            array,
+            _need(weights, f"{prefix}.conv.conv.conv.weight"),
+            _need(weights, f"{prefix}.conv.conv.conv.bias"),
+            mx=mx,
+        )
     if use_convtranspose:
         expanded = split_conv_transpose3d_ncdhw(
             array,
@@ -228,6 +240,47 @@ def vae_upsample_ncdhw(
         mx=mx,
         convolution=arithmetic.conv3d_ncdhw,
     )
+
+
+# Kernel taps feeding output parity 0 and 1 along one axis of a k=3, s=2, p=1
+# transposed convolution: output 2m takes input m through tap 1; output 2m+1
+# takes inputs m and m+1 through taps 2 and 0.
+_PHASE_TAPS = (slice(1, 2), slice(2, None, -2))
+
+
+def _phase_conv_transpose3d_ncdhw(
+    array: Array, weight: Array, bias: Array, *, mx: MlxRuntime
+) -> Array:
+    """ConvTranspose3d(kernel 3, stride 2, padding 1, output_padding 1) as eight phase convolutions.
+
+    ``weight`` is the Torch ``[I, O, 3, 3, 3]`` layout. Each output parity is a stride-1
+    convolution of the input with its one or two taps per axis, and is written into its
+    interleaved positions of one preallocated output. MLX 0.32.5 instead unfolds all
+    27 taps over the zero-dilated 2x grid, which needed about 63 GiB for the mask
+    decoder's 64-channel 96x96x128 window; this route peaks near 3.4 GiB, does an
+    eighth of the multiply-adds and differs from that unfold by float32 rounding only.
+    """
+    if tuple(weight.shape[2:]) != (3, 3, 3):
+        raise ValueError(f"phase transposed convolution needs a 3x3x3 kernel; got {weight.shape}")
+    x = to_ndhwc(array, mx)
+    kernel = conv_transpose3d_weight_to_mlx(weight, mx)
+    n, depth, height, width, _ = x.shape
+    channels = int(kernel.shape[0])
+    output = mx.zeros((n, depth, 2, height, 2, width, 2, channels), dtype=x.dtype)
+    for pd in (0, 1):
+        for ph in (0, 1):
+            for pw in (0, 1):
+                # Odd phases read input m + 1; the trailing zero plane is output_padding.
+                source = mx.pad(x, [(0, 0), (0, pd), (0, ph), (0, pw), (0, 0)])
+                phase = mx.conv3d(
+                    source, kernel[:, _PHASE_TAPS[pd], _PHASE_TAPS[ph], _PHASE_TAPS[pw], :]
+                )
+                output[:, :, pd, :, ph, :, pw, :] = phase + bias
+                # Evaluating each phase keeps one phase convolution alive at a time
+                # and lets the slice update write into the output in place.
+                mx.eval(output)
+                del source, phase
+    return to_ncdhw(mx.reshape(output, (n, 2 * depth, 2 * height, 2 * width, channels)), mx)
 
 
 def vae_downsample_ncdhw(

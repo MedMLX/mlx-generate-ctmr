@@ -199,7 +199,7 @@ wheels = [
 [[package]]
 name = "medmlx-core"
 version = "0.3.7"
-source = { git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=f5d85da1dea994d88c6f600edb87d0dc58c750dc#f5d85da1dea994d88c6f600edb87d0dc58c750dc" }
+source = { git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3#b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3" }
 dependencies = [
     { name = "httpx" },
     { name = "huggingface-hub" },
@@ -258,7 +258,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "medmlx-core", extras = ["nifti"], git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=f5d85da1dea994d88c6f600edb87d0dc58c750dc" },
+    { name = "medmlx-core", extras = ["nifti"], git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.5" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "numpy", specifier = ">=2.0,<3" },
