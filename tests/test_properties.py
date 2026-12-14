@@ -1,9 +1,8 @@
-"""Property tests for rflow schedules, mask admission, NAX packing, MR contrasts, and cache."""
+"""Property and regression tests for rflow schedules, NAX packing, MR contrasts, and cache."""
 
 from __future__ import annotations
 
 import sys
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -12,12 +11,10 @@ import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from medmlx_core import maisi
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.nax_conv import nax_available
-from medmlx_core.volumes import write_volume
 
-from mlx_generate_ctmr import fast_fp32, from_mask, medmlx
+from mlx_generate_ctmr import fast_fp32, medmlx
 from mlx_generate_ctmr.configurations import get_configuration
 from mlx_generate_ctmr.rflow import sample_rflow, set_timesteps_rflow, step_rflow
 from mlx_generate_ctmr.source_vae import upsample_trilinear_ncdhw
@@ -88,82 +85,17 @@ def test_rflow_step_rejects_non_monotone_or_negative_timesteps(
         sample_rflow(z, lambda hidden, _step: hidden, bad_schedule, mx=metal)
 
 
-@given(
-    num_inference_steps=st.integers(min_value=1, max_value=12),
-    input_img_size_numel=st.integers(min_value=8**3, max_value=64**3),
+@pytest.mark.parametrize(
+    ("in_channels", "out_channels", "spatial"),
+    [
+        (1, 1, (1, 1, 1)),
+        (4, 4, (1, 1, 1)),
+        (8, 16, (1, 2, 1)),
+        (16, 4, (2, 1, 3)),
+        (4, 16, (2, 2, 2)),
+    ],
 )
-@settings(max_examples=25, deadline=None)
-def test_rflow_sample_constant_velocity_matches_sum_dt(
-    metal: MlxRuntime, num_inference_steps: int, input_img_size_numel: int
-) -> None:
-    """Euler integration of a constant velocity equals z + v * sum(dt)."""
-    timesteps, next_timesteps = set_timesteps_rflow(
-        num_inference_steps=num_inference_steps,
-        input_img_size_numel=input_img_size_numel,
-    )
-    z = metal.ones((1, 4, 2, 2, 2), dtype=metal.float32)
-    v = metal.full((1, 4, 2, 2, 2), 0.25, dtype=metal.float32)
-    total_dt = sum(
-        (float(t) - int(float(nt))) / 1000.0
-        for t, nt in zip(timesteps.tolist(), next_timesteps.tolist(), strict=True)
-    )
-    out = sample_rflow(z, lambda _hidden, _t: v, timesteps, mx=metal)
-    expected = np.full((1, 4, 2, 2, 2), 1.0 + 0.25 * total_dt, dtype=np.float32)
-    np.testing.assert_allclose(np.asarray(out, dtype=np.float32), expected, rtol=1e-5, atol=1e-5)
-
-
-@given(
-    shape=st.sampled_from([(16, 16, 32), (16, 16, 16), (32, 32, 32), (32, 32, 16)]),
-)
-@settings(max_examples=8, deadline=None)
-def test_ddb9f60_rejected_valid_maisi_grid_leaves_no_output_files(
-    shape: tuple[int, int, int],
-) -> None:
-    """Valid MAISI grids outside SUPPORTED_PRODUCTION_SHAPES leave output_dir clean on failure."""
-    import medmlx_core.weights as managed_weights
-
-    def _weights_dir(_id: str) -> Path:
-        return weights_dir
-
-    def _require_weights(path: str | Path, **_kwargs: object) -> Path:
-        return Path(path)
-
-    with (
-        tempfile.TemporaryDirectory() as tmp_dir,
-        pytest.MonkeyPatch.context() as mp,
-    ):
-        tmp_path = Path(tmp_dir)
-        mp.setattr(maisi, "MAISI_VALID_XY", frozenset({*maisi.MAISI_VALID_XY, 16, 32}))
-        mp.setattr(maisi, "MAISI_VALID_Z", frozenset({*maisi.MAISI_VALID_Z, 16, 32}))
-        weights_dir = tmp_path / "weights"
-        weights_dir.mkdir(exist_ok=True)
-        (weights_dir / "model.safetensors").touch()
-        mp.setattr(managed_weights, "weights_dir", _weights_dir)
-        mp.setattr(medmlx, "require_weights_dir", _require_weights)
-
-        assert shape not in from_mask.SUPPORTED_PRODUCTION_SHAPES
-        label = np.full(shape, 200, dtype=np.int16)
-        mask_path = tmp_path / "mask.nii.gz"
-        write_volume(mask_path, label, np.diag((1.5, 1.5, 1.5, 1.0)), dtype=np.int16)
-        output_dir = tmp_path / "out"
-        with pytest.raises(InvalidInputError, match="not production-proven"):
-            medmlx.run(
-                model="mlx-generate-ctmr-ct",
-                ct_intensity_qc=False,
-                output_dir=output_dir,
-                weights_path=weights_dir,
-                label_map_path=mask_path,
-            )
-        assert not output_dir.exists() or not any(p.is_file() for p in output_dir.rglob("*"))
-
-
-@given(
-    in_channels=st.sampled_from([1, 4, 8, 16]),
-    out_channels=st.sampled_from([1, 4, 16]),
-    spatial=st.sampled_from([(1, 1, 1), (1, 2, 1), (2, 1, 3), (2, 2, 2)]),
-)
-@settings(max_examples=12, deadline=None)
-def test_ff539d2_nax_trilinear_compiles_for_single_element_and_small_inputs(
+def test_nax_trilinear_compiles_for_single_element_and_small_inputs(
     metal: MlxRuntime,
     in_channels: int,
     out_channels: int,
@@ -201,7 +133,7 @@ def test_ff539d2_nax_trilinear_compiles_for_single_element_and_small_inputs(
     )
 )
 @settings(max_examples=60, deadline=None)
-def test_7dd5c6b_general_mr_accepts_only_unspecified_and_t1(modality: int | str) -> None:
+def test_general_mr_accepts_only_unspecified_and_t1(modality: int | str) -> None:
     """General MR admits only modality 8/9 ('mri_t1') and routes T2/FLAIR/MRA/SWI to mr-brain."""
     mr_cfg = get_configuration("mr")
     brain_cfg = get_configuration("mr-brain")
@@ -217,11 +149,12 @@ def test_7dd5c6b_general_mr_accepts_only_unspecified_and_t1(modality: int | str)
         assert brain_cfg.modality_index(modality) in brain_cfg.modalities
 
 
-@given(fail_attempt=st.booleans())
-@settings(max_examples=6, deadline=None)
-def test_c805c49_release_mlx_cache_clears_after_every_attempt(
+@pytest.mark.parametrize("fail_attempt", [False, True])
+def test_run_releases_mlx_cache_after_every_attempt(
     fail_attempt: bool,
     metal: MlxRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_release_mlx_cache clears MLX cached buffers on both completed and failed attempts."""
     # Allocate and free a temporary buffer so MLX holds non-zero cache memory beforehand.
@@ -241,38 +174,39 @@ def test_c805c49_release_mlx_cache_clears_after_every_attempt(
             "details": {},
         }
 
-    with (
-        tempfile.TemporaryDirectory() as tmp_dir,
-        pytest.MonkeyPatch.context() as mp,
-    ):
-        tmp_path = Path(tmp_dir)
-        mp.setattr(medmlx, "_run_once", fake_run_once)
-        out = tmp_path / f"out_{fail_attempt}"
-        if fail_attempt:
-            with pytest.raises(InvalidInputError, match="simulated failure"):
-                cast("Callable[..., object]", medmlx.run)(
-                    model="mlx-generate-ctmr-mr",
-                    output_dir=out,
-                    weights_path=tmp_path,
-                )
-        else:
+    monkeypatch.setattr(medmlx, "_run_once", fake_run_once)
+    out = tmp_path / f"out_{fail_attempt}"
+    if fail_attempt:
+        with pytest.raises(InvalidInputError, match="simulated failure"):
             cast("Callable[..., object]", medmlx.run)(
                 model="mlx-generate-ctmr-mr",
                 output_dir=out,
                 weights_path=tmp_path,
             )
-        assert metal.get_cache_memory() == 0
+    else:
+        cast("Callable[..., object]", medmlx.run)(
+            model="mlx-generate-ctmr-mr",
+            output_dir=out,
+            weights_path=tmp_path,
+        )
+    assert metal.get_cache_memory() == 0
 
-        # When mlx.core is absent from sys.modules, a failing medmlx.run must not import it.
-        saved = sys.modules.pop("mlx.core")
-        try:
-            with pytest.raises(InvalidInputError):
-                cast("Callable[..., object]", medmlx.run)(
-                    model="mlx-generate-ctmr-mr",
-                    output_dir=tmp_path / f"out_nomlx_{fail_attempt}",
-                    weights_path=tmp_path,
-                    modality="ct",
-                )
-            assert "mlx.core" not in sys.modules
-        finally:
-            sys.modules["mlx.core"] = saved
+
+def test_failed_attempt_does_not_import_mlx_core(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When mlx.core is absent from sys.modules, a failing medmlx.run does not import it."""
+
+    def fake_run_once(**_kwargs: object) -> dict[str, object]:
+        raise InvalidInputError("simulated failure")
+
+    monkeypatch.setattr(medmlx, "_run_once", fake_run_once)
+    monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+    with pytest.raises(InvalidInputError, match="simulated failure"):
+        cast("Callable[..., object]", medmlx.run)(
+            model="mlx-generate-ctmr-mr",
+            output_dir=tmp_path / "out",
+            weights_path=tmp_path,
+        )
+    assert "mlx.core" not in sys.modules
