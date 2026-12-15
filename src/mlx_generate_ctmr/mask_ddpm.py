@@ -290,14 +290,16 @@ def sample_mask_latent_ncdhw(
         channels=None if raw_channels is None else tuple(raw_channels),
         default_resblock_updown=False,
     )
+    mode = active_precision()
     can_compile = (
-        active_precision() == "fast-fp32"
+        mode != "source-fp32"
         and int(context.shape[1]) == 1
         and fast_fp32.unet_fits_single_slab(
             batch=int(hidden.shape[0]),
             spatial=(int(hidden.shape[2]), int(hidden.shape[3]), int(hidden.shape[4])),
             in_channels=int(hidden.shape[1]),
             channels=topology.channels,
+            exact=mode == "fast-fp32",
         )
     )
     step_fn = mx.compile(_step) if can_compile else _step

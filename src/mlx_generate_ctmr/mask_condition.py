@@ -16,7 +16,8 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core.layout import require_ncdhw
-from medmlx_core.maisi import (
+
+from mlx_generate_ctmr.maisi import (
     NV_GENERATE_CT_SIZE_CONTROL_PATHOLOGIES,
     MaisiLabel,
     NvGenerateAnatomySize,

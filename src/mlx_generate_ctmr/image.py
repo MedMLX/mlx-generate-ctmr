@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32
 from mlx_generate_ctmr.condition import SPACING_SCALE, modality_class_labels
 from mlx_generate_ctmr.configurations import Configuration, ModelConfiguration, get_configuration
 from mlx_generate_ctmr.decode import Z_SCALE, sliding_window_decode_ncdhw
@@ -283,11 +283,13 @@ def sample_image_latent_ncdhw(
 
     batch = int(hidden.shape[0])
     step_batch = batch if guidance == 0.0 or guidance_execution == "sequential" else 2 * batch
-    use_compile = unet_arithmetic() is fast_fp32 and fast_fp32.unet_fits_single_slab(
+    arith = unet_arithmetic()
+    use_compile = (arith is fast_fp32 or arith is fast_fp16) and fast_fp32.unet_fits_single_slab(
         batch=step_batch,
         spatial=(int(hidden.shape[2]), int(hidden.shape[3]), int(hidden.shape[4])),
         in_channels=int(unet_constructor["in_channels"]),
         channels=int_sequence(unet_constructor["num_channels"], name="num_channels"),
+        exact=arith is fast_fp32,
     )
 
     def _single_pass(state: Array, t: Array, cls: Array) -> Array:

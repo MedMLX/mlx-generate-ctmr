@@ -185,7 +185,7 @@ The CT and its labels share the prepared mask's grid.
 | `num_inference_steps` | 1 to 1000; default 30 |
 | `sliding_window_size`, `sliding_window_overlap`, `autoencoder_tp_num_splits` | VAE decode windows in latent voxels (multiples of 16), overlap, and split count (1, 2, 4, 8 or 16) |
 | `overwrite` | `False` by default, which refuses to replace existing outputs |
-| `precision` | `fast-fp32` (default) or `source-fp32`, which keeps the CUDA operation order |
+| `precision` | `fast-fp32` (default), `fast-fp16` (1-MMA FP16 NAX with FP32 norms, embeddings, scheduler and final outputs), or `source-fp32` (CUDA operation order) |
 | `attention_scratch_bytes` | Optional byte budget for attention score matrices; not a total memory limit |
 
 `run` returns `{"outputs": {role: path}, "artifacts": {role: ...}, "details": {...}}`.

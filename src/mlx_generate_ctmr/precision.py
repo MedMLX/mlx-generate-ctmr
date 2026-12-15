@@ -1,12 +1,16 @@
-"""Request-scoped choice between fast and source-ordered FP32 arithmetic, without importing MLX.
+"""Request-scoped choice between fast FP16, fast FP32 and source-ordered FP32 arithmetic.
 
-``"fast-fp32"`` (the default) runs the image UNet, ControlNet and VAE decoder on
-``fast_fp32``: implicit-GEMM convolutions on M5 neural accelerators when available
-(ordinary MLX GPU convolutions otherwise), fused group norm/SiLU/residual epilogues
-and flash attention, all accumulating in FP32
-but not in the CUDA operation order. ``"source-fp32"`` keeps the CUDA-matched
-``source_fp32``/``source_vae`` kernels that the seeded MONAI references and the
-retained pretrained MR-Brain CUDA comparison were recorded against.
+``"fast-fp32"`` (the default) runs the image UNet, ControlNet, mask UNet and
+VAE decoders on ``fast_fp32``: implicit-GEMM split-FP16 convolutions on M5
+neural accelerators when available (ordinary MLX GPU convolutions otherwise),
+fused group norm/SiLU/residual epilogues and flash attention, all accumulating
+in FP32 but not in the CUDA operation order. ``"fast-fp16"`` runs 1-MMA FP16
+NAX convolutions (``EXACT=False``) and the FP16 NAX flash-attention kernel
+while keeping GroupNorm statistics, time/conditioning embeddings, scheduler
+arithmetic and final UNet/VAE outputs in FP32. ``"source-fp32"`` keeps the
+CUDA-matched ``source_fp32``/``source_vae`` kernels that the seeded MONAI
+references and the retained pretrained MR-Brain CUDA comparison were recorded
+against.
 """
 
 from __future__ import annotations
@@ -16,14 +20,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final, Literal
 
-from mlx_generate_ctmr import fast_fp32, source_fp32, source_vae
+from mlx_generate_ctmr import fast_fp16, fast_fp32, source_fp32, source_vae
 
 if TYPE_CHECKING:
     from mlx_generate_ctmr._types import UnetArithmetic, VaeArithmetic
 
-type Precision = Literal["fast-fp32", "source-fp32"]
+type Precision = Literal["fast-fp16", "fast-fp32", "source-fp32"]
 
-PRECISIONS: Final[tuple[Precision, ...]] = ("fast-fp32", "source-fp32")
+PRECISIONS: Final[tuple[Precision, ...]] = ("fast-fp16", "fast-fp32", "source-fp32")
 
 _precision: ContextVar[Precision] = ContextVar("mlx_generate_ctmr_precision", default="fast-fp32")
 
@@ -50,11 +54,26 @@ def active_precision() -> Precision:
     return _precision.get()
 
 
+def is_fast_precision() -> bool:
+    """Whether the active precision uses native fast kernels (``fast-fp32`` or ``fast-fp16``)."""
+    return _precision.get() != "source-fp32"
+
+
 def unet_arithmetic() -> UnetArithmetic:
     """Image UNet/ControlNet arithmetic module for the active precision."""
-    return source_fp32 if _precision.get() == "source-fp32" else fast_fp32
+    mode = _precision.get()
+    if mode == "source-fp32":
+        return source_fp32
+    if mode == "fast-fp16":
+        return fast_fp16
+    return fast_fp32
 
 
 def vae_arithmetic() -> VaeArithmetic:
     """Image VAE decoder arithmetic module for the active precision."""
-    return source_vae if _precision.get() == "source-fp32" else fast_fp32
+    mode = _precision.get()
+    if mode == "source-fp32":
+        return source_vae
+    if mode == "fast-fp16":
+        return fast_fp16
+    return fast_fp32

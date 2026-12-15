@@ -29,8 +29,8 @@ from medmlx_core.ops import (
     split_conv_transpose3d_ncdhw,
 )
 
-from mlx_generate_ctmr import fast_fp32
-from mlx_generate_ctmr.precision import active_precision
+from mlx_generate_ctmr import fast_fp16, fast_fp32
+from mlx_generate_ctmr.precision import is_fast_precision
 from mlx_generate_ctmr.unet import bool_sequence, int_sequence
 
 
@@ -54,6 +54,7 @@ def decode_vae_ncdhw(
 
     require_ncdhw(latent, name="vae latent")
     _refuse_unsupported(constructor)
+    fast = arithmetic is fast_fp32 or arithmetic is fast_fp16
     post_quant = _conv(
         latent,
         weights,
@@ -62,7 +63,7 @@ def decode_vae_ncdhw(
         mx=mx,
         num_splits=1,
         dim_split=1,
-        arithmetic=arithmetic,
+        arithmetic=fast_fp32 if arithmetic is fast_fp16 else arithmetic,
     )
     def _decode_blocks(post_quant_input: Array) -> Array:
         return run_vae_decoder_ncdhw(
@@ -71,7 +72,7 @@ def decode_vae_ncdhw(
 
     decoded = (
         _decode_blocks(post_quant)
-        if arithmetic is fast_fp32
+        if fast
         else mx.compile(_decode_blocks)(post_quant)
     )
     return post_quant, decoded
@@ -130,8 +131,16 @@ def vae_resblock_ncdhw(
     ``fast_fp32`` runs its fused block on the whole volume, without splits.
     """
 
-    if arithmetic is fast_fp32:
-        return _fast_resblock([array], weights, prefix, num_groups=num_groups, eps=eps, mx=mx)
+    if arithmetic is fast_fp32 or arithmetic is fast_fp16:
+        return _fast_resblock(
+            [array],
+            weights,
+            prefix,
+            num_groups=num_groups,
+            eps=eps,
+            mx=mx,
+            half=arithmetic is fast_fp16,
+        )
     hidden = arithmetic.group_norm_ncdhw(
         array,
         _need(weights, f"{prefix}.norm1.weight"),
@@ -199,12 +208,15 @@ def vae_upsample_ncdhw(
 ) -> Array:
     """MaisiUpsample: either ConvTranspose3d or trilinear x2 then k=3 conv."""
 
-    if use_convtranspose and arithmetic is fast_fp32:
+    fast = arithmetic is fast_fp32 or arithmetic is fast_fp16
+    half = arithmetic is fast_fp16
+    if use_convtranspose and fast:
         return _phase_conv_transpose3d_ncdhw(
             array,
             _need(weights, f"{prefix}.conv.conv.conv.weight"),
             _need(weights, f"{prefix}.conv.conv.conv.bias"),
             mx=mx,
+            half=half,
         )
     if use_convtranspose:
         expanded = split_conv_transpose3d_ncdhw(
@@ -221,12 +233,13 @@ def vae_upsample_ncdhw(
         # Materialize the transposed grid once for all following convolution slabs.
         return mx.contiguous(expanded)
 
-    if arithmetic is fast_fp32:
+    if fast:
         return fast_fp32.trilinear_conv3d_ncdhw(
             array,
             _need(weights, f"{prefix}.conv.conv.conv.weight"),
             _need(weights, f"{prefix}.conv.conv.conv.bias"),
             mx=mx,
+            half=half,
         )
     upsampled = arithmetic.upsample_trilinear_ncdhw(array, mx=mx)
     return split_conv3d_ncdhw(
@@ -249,7 +262,7 @@ _PHASE_TAPS = (slice(1, 2), slice(2, None, -2))
 
 
 def _phase_conv_transpose3d_ncdhw(
-    array: Array, weight: Array, bias: Array, *, mx: MlxRuntime
+    array: Array, weight: Array, bias: Array, *, mx: MlxRuntime, half: bool = False
 ) -> Array:
     """ConvTranspose3d(kernel 3, stride 2, padding 1, output_padding 1) as eight phase convolutions.
 
@@ -262,8 +275,12 @@ def _phase_conv_transpose3d_ncdhw(
     """
     if tuple(weight.shape[2:]) != (3, 3, 3):
         raise ValueError(f"phase transposed convolution needs a 3x3x3 kernel; got {weight.shape}")
-    x = to_ndhwc(array, mx)
+    x = to_ndhwc(array.astype(mx.float16) if half and array.dtype != mx.float16 else array, mx)
     kernel = conv_transpose3d_weight_to_mlx(weight, mx)
+    phase_bias = bias
+    if half:
+        kernel = kernel.astype(mx.float16)
+        phase_bias = bias.astype(mx.float16)
     n, depth, height, width, _ = x.shape
     channels = int(kernel.shape[0])
     output = mx.zeros((n, depth, 2, height, 2, width, 2, channels), dtype=x.dtype)
@@ -275,7 +292,7 @@ def _phase_conv_transpose3d_ncdhw(
                 phase = mx.conv3d(
                     source, kernel[:, _PHASE_TAPS[pd], _PHASE_TAPS[ph], _PHASE_TAPS[pw], :]
                 )
-                output[:, :, pd, :, ph, :, pw, :] = phase + bias
+                output[:, :, pd, :, ph, :, pw, :] = phase + phase_bias
                 # Evaluating each phase keeps one phase convolution alive at a time
                 # and lets the slice update write into the output in place.
                 mx.eval(output)
@@ -353,8 +370,10 @@ def run_vae_decoder_ncdhw(
     attn = bool_sequence(constructor["attention_levels"], name="attention_levels")
     groups = int(constructor["norm_num_groups"])
     eps = float(constructor["norm_eps"])
+    fast = arithmetic is fast_fp32 or arithmetic is fast_fp16
+    half = arithmetic is fast_fp16
     # Splits bound memory without changing results; the fast path does not need them.
-    splits = 1 if arithmetic is fast_fp32 else int(constructor["num_splits"])
+    splits = 1 if fast else int(constructor["num_splits"])
     dim_split = int(constructor["dim_split"])
     use_convtranspose = bool(constructor.get("use_convtranspose"))
     hidden = _conv(
@@ -375,12 +394,18 @@ def run_vae_decoder_ncdhw(
         if has_attn:
             raise ValueError("image VAE dest has no attention blocks")
         for _ in range(n_res):
-            if arithmetic is fast_fp32:
+            if fast:
                 # Hand over the only reference so the block can free its input early.
                 state = [hidden]
                 del hidden
                 hidden = _fast_resblock(
-                    state, weights, f"decoder.blocks.{index}", num_groups=groups, eps=eps, mx=mx
+                    state,
+                    weights,
+                    f"decoder.blocks.{index}",
+                    num_groups=groups,
+                    eps=eps,
+                    mx=mx,
+                    half=half,
                 )
             else:
                 hidden = vae_resblock_ncdhw(
@@ -406,7 +431,7 @@ def run_vae_decoder_ncdhw(
                 use_convtranspose=use_convtranspose,
                 arithmetic=arithmetic,
             )
-            if arithmetic is fast_fp32:
+            if fast:
                 # Free the smaller input before the next block packs this output.
                 mx.eval(hidden)
             index += 1
@@ -414,9 +439,15 @@ def run_vae_decoder_ncdhw(
         _need(weights, f"decoder.blocks.{index}.weight"),
         _need(weights, f"decoder.blocks.{index}.bias"),
     )
-    if arithmetic is fast_fp32:
+    if fast:
+        # Keep the final decoder output/logits in FP32 for HU rescale and label argmax.
+        if hidden.dtype != mx.float32:
+            hidden_fp32 = hidden.astype(mx.float32)
+            del hidden
+        else:
+            hidden_fp32 = hidden
         return fast_fp32.norm_conv3d_ncdhw(
-            hidden,
+            hidden_fp32,
             *_conv_weights(weights, f"decoder.blocks.{index + 1}"),
             norm=norm,
             num_groups=groups,
@@ -478,7 +509,7 @@ def _run_encoder(
         mx=mx,
         num_splits=splits,
         dim_split=dim_split,
-        arithmetic=fast_fp32 if active_precision() == "fast-fp32" else ops,
+        arithmetic=fast_fp32 if is_fast_precision() else ops,
     )
     index = 1
     for level, (_block_out, n_res, has_attn) in enumerate(
@@ -536,8 +567,9 @@ def _fast_resblock(
     num_groups: int,
     eps: float,
     mx: MlxRuntime,
+    half: bool = False,
 ) -> Array:
-    """Run one decoder ``MaisiResBlock`` through ``fast_fp32``, consuming ``state``."""
+    """Run one decoder ``MaisiResBlock`` through fast arithmetic, consuming ``state``."""
     shortcut = f"{prefix}.nin_shortcut"
     has_shortcut = f"{shortcut}.conv.conv.weight" in weights
     return fast_fp32.vae_resblock_ncdhw(
@@ -550,6 +582,7 @@ def _fast_resblock(
         num_groups=num_groups,
         eps=eps,
         mx=mx,
+        half=half,
     )
 
 

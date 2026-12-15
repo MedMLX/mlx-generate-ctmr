@@ -82,10 +82,10 @@ from mlx_generate_ctmr.source_vae import (
 
 _NAX_DISABLE_ENV = "MLX_GENERATE_NAX_CONV"
 
-# Packed weights keyed by (id(weight), upsample). The weak reference both
+# Packed weights keyed by (id(weight), upsample, half). The weak reference both
 # validates that the id still names the same array and evicts on collection.
-_packed: dict[tuple[int, bool], tuple[weakref.ref[Array], Array]] = {}
-_VAE_SLAB_THRESHOLD = 2 * 1024**3  # bytes per full-resolution output feature map
+_packed: dict[tuple[int, bool, bool], tuple[weakref.ref[Array], Array]] = {}
+_VAE_SLAB_THRESHOLD = 2 * 1024**3  # bytes per full-resolution FP32 output feature map
 
 
 def _nax_available(mx: MlxRuntime) -> bool:
@@ -100,6 +100,7 @@ def unet_fits_single_slab(
     in_channels: int,
     channels: Sequence[int],
     has_decoder: bool = True,
+    exact: bool = True,
 ) -> bool:
     """Whether every UNet/ControlNet NAX 3x3x3 conv runs in a single slab (compile-safe)."""
     depth, height, width = spatial
@@ -122,7 +123,7 @@ def unet_fits_single_slab(
             h,
             w,
             c_in,
-            exact=True,
+            exact=exact,
             stride=1,
             upsample=False,
             out_channels=c_out,
@@ -131,16 +132,17 @@ def unet_fits_single_slab(
     )
 
 
-def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime) -> Array:
-    """Cache packed convolution weights for the selected upsampling mode."""
-    key = (id(weight), upsample)
+def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime, half: bool = False) -> Array:
+    """Cache packed convolution weights for the selected upsampling and precision mode."""
+    key = (id(weight), upsample, half)
     hit = _packed.get(key)
     if hit is not None and hit[0]() is weight:
         return hit[1]
+    source = weight.astype(mx.float16) if half and weight.dtype != mx.float16 else weight
     packed = (
-        _core_pack_upsample_weight(weight, mx, layout="ncdhw")
+        _core_pack_upsample_weight(source, mx, layout="ncdhw")
         if upsample
-        else _core_pack_weight(weight, mx, layout="ncdhw")
+        else _core_pack_weight(source, mx, layout="ncdhw")
     )
 
     def _evict(ref: weakref.ref[Array]) -> None:
@@ -152,11 +154,16 @@ def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime) -> Array:
     return packed
 
 
-def prepare_unet_weights(weights: Mapping[str, Array], mx: MlxRuntime) -> None:
+def prepare_unet_weights(
+    weights: Mapping[str, Array], mx: MlxRuntime, *, half: bool = False
+) -> None:
     """Materialize the fixed NAX filters before tracing a repeated diffusion step.
 
-    Packing inside the compiled function repeats the split-FP16 conversion
-    at each timestep. Evaluate one filter at a time to release its temporaries.
+    Packing inside the compiled function repeats the FP16 conversion at each
+    timestep. Under ``half=True`` the final output head and ControlNet mask
+    conditioning encoder stay in exact split-FP16 mode so embeddings and
+    predicted velocities/noise remain FP32. Evaluate one filter at a time to
+    release its temporaries.
     """
     if not _nax_available(mx):
         return
@@ -166,7 +173,8 @@ def prepare_unet_weights(weights: Mapping[str, Array], mx: MlxRuntime) -> None:
         upsample = name.endswith(
             (".upsampler.postconv.conv.weight", ".upsampler.conv1.conv.weight")
         )
-        mx.eval(_pack(weight, upsample=upsample, mx=mx))
+        keep_fp32 = name == "out.2.conv.weight" or name.startswith("controlnet_cond_embedding.")
+        mx.eval(_pack(weight, upsample=upsample, mx=mx, half=half and not keep_fp32))
 
 
 def drop_packed_weights(weights: Iterable[Array]) -> None:
@@ -176,10 +184,11 @@ def drop_packed_weights(weights: Iterable[Array]) -> None:
         del _packed[key]
 
 
-def _use_nax(array: Array, weight: Array, mx: MlxRuntime) -> bool:
+def _use_nax(array: Array, weight: Array, mx: MlxRuntime, *, half: bool = False) -> bool:
     """Choose the accelerator convolution path when its constraints are met."""
+    dtype_ok = array.dtype in (mx.float16, mx.float32) if half else array.dtype == mx.float32
     return (
-        array.dtype == mx.float32
+        dtype_ok
         and tuple(int(n) for n in weight.shape[2:]) == (3, 3, 3)
         and _nax_available(mx)
     )
@@ -194,22 +203,49 @@ def group_norm_ncdhw(
     eps: float,
     mx: MlxRuntime,
     apply_silu: bool = False,
+    half: bool = False,
 ) -> Array:
     """Group norm with FP32 statistics and an optional fused SiLU."""
+    out_dtype = mx.float16 if half else mx.float32
     if native_group_norm_eligible(array, num_groups):
         return native_group_norm(
-            array, weight, bias, groups=num_groups, eps=eps, silu=apply_silu, mx=mx
+            array,
+            weight,
+            bias,
+            groups=num_groups,
+            eps=eps,
+            silu=apply_silu,
+            output_dtype=out_dtype,
+            mx=mx,
         )
-    hidden = ops.group_norm_ncdhw(array, weight, bias, num_groups=num_groups, eps=eps, mx=mx)
-    return silu(hidden, mx) if apply_silu else hidden
+    source = array if array.dtype == mx.float32 else array.astype(mx.float32)
+    hidden = ops.group_norm_ncdhw(source, weight, bias, num_groups=num_groups, eps=eps, mx=mx)
+    if apply_silu:
+        hidden = silu(hidden, mx)
+    return hidden.astype(mx.float16) if half else hidden
 
 
 def pointwise_conv_ncdhw(
-    array: Array, weight: Array, bias: Array | None, *, mx: MlxRuntime
+    array: Array,
+    weight: Array,
+    bias: Array | None,
+    *,
+    mx: MlxRuntime,
+    half: bool = False,
 ) -> Array:
-    """1x1x1 convolution as an FP32 ``(O, C) @ (B, C, DHW)`` matmul without layout copies."""
+    """1x1x1 convolution as ``(O, C) @ (B, C, DHW)`` matmul without layout copies."""
     batch, channels = int(array.shape[0]), int(array.shape[1])
     spatial = tuple(int(n) for n in array.shape[2:])
+    if half:
+        x = array if array.dtype == mx.float16 else array.astype(mx.float16)
+        w = weight if weight.dtype == mx.float16 else weight.astype(mx.float16)
+        out = mx.reshape(w, (int(w.shape[0]), channels)) @ mx.reshape(
+            x, (batch, channels, math.prod(spatial))
+        )
+        if bias is not None:
+            b = bias if bias.dtype == mx.float16 else bias.astype(mx.float16)
+            out = out + mx.reshape(b, (-1, 1))
+        return mx.reshape(out, (batch, int(w.shape[0]), *spatial))
     out = mx.reshape(weight, (int(weight.shape[0]), channels)) @ mx.reshape(
         array, (batch, channels, math.prod(spatial))
     )
@@ -226,31 +262,43 @@ def conv3d_ncdhw(
     padding: int,
     mx: MlxRuntime,
     stride: int = 1,
+    half: bool = False,
 ) -> Array:
     """NCDHW convolution with a Torch ``(O, C, K, K, K)`` weight; see the module notes."""
     kernel = int(weight.shape[2])
     if kernel == 1 and padding == 0 and stride == 1:
-        return pointwise_conv_ncdhw(array, weight, bias, mx=mx)
+        return pointwise_conv_ncdhw(array, weight, bias, mx=mx, half=half)
     if (
-        int(weight.shape[1]) == 1
+        not half
+        and int(weight.shape[1]) == 1
         and small_channel_conv3d_eligible(
             array, weight, layout="ncdhw", padding=padding, stride=stride
         )
     ):
         return small_channel_conv3d(array, weight, bias, layout="ncdhw", mx=mx)
-    if padding == 1 and stride in (1, 2) and _use_nax(array, weight, mx):
+    if padding == 1 and stride in (1, 2) and _use_nax(array, weight, mx, half=half):
+        x = array.astype(mx.float16) if half and array.dtype != mx.float16 else array
         return _core_nax_conv3d(
-            array,
-            _pack(weight, upsample=False, mx=mx),
+            x,
+            _pack(weight, upsample=False, mx=mx, half=half),
             _bias(weight, bias, mx),
             layout="ncdhw",
             stride=stride,
             mx=mx,
         )
-    if small_channel_conv3d_eligible(
+    if not half and small_channel_conv3d_eligible(
         array, weight, layout="ncdhw", padding=padding, stride=stride
     ):
         return small_channel_conv3d(array, weight, bias, layout="ncdhw", mx=mx)
+    if half:
+        x = array if array.dtype == mx.float16 else array.astype(mx.float16)
+        w = weight if weight.dtype == mx.float16 else weight.astype(mx.float16)
+        b = (
+            None
+            if bias is None
+            else (bias if bias.dtype == mx.float16 else bias.astype(mx.float16))
+        )
+        return ops.conv3d_ncdhw(x, w, b, padding=padding, stride=stride, mx=mx)
     return ops.conv3d_ncdhw(array, weight, bias, padding=padding, stride=stride, mx=mx)
 
 
@@ -271,6 +319,7 @@ def norm_conv3d_ncdhw(
     mx: MlxRuntime,
     upsample: bool = False,
     residual: Array | None = None,
+    half: bool = False,
 ) -> Array:
     """``conv(upsample?(silu?(norm?(x)))) + bias (+ residual)`` for padding-1 3x3x3 kernels.
 
@@ -279,43 +328,72 @@ def norm_conv3d_ncdhw(
     normalization, SiLU and upsampling happen while packing/indexing the input
     and bias and residual are added to the FP32 accumulator.
     """
-    if _use_nax(array, weight, mx):
-        if norm is not None and native_group_norm_eligible(array, num_groups):
+    if _use_nax(array, weight, mx, half=half):
+        x = array.astype(mx.float16) if half and array.dtype != mx.float16 else array
+        res = (
+            None
+            if residual is None
+            else (
+                residual.astype(mx.float16)
+                if half and residual.dtype != mx.float16
+                else residual
+            )
+        )
+        if norm is not None and native_group_norm_eligible(x, num_groups):
             return _core_nax_group_norm_conv3d(
-                array,
+                x,
                 norm[0],
                 norm[1],
-                _pack(weight, upsample=upsample, mx=mx),
+                _pack(weight, upsample=upsample, mx=mx, half=half),
                 bias,
                 groups=num_groups,
                 eps=eps,
                 layout="ncdhw",
                 activation="silu" if apply_silu else "none",
                 upsample=upsample,
-                residual=residual,
+                residual=res,
                 mx=mx,
             )
         if norm is None:
             return _core_nax_conv3d(
-                array,
-                _pack(weight, upsample=upsample, mx=mx),
+                x,
+                _pack(weight, upsample=upsample, mx=mx, half=half),
                 bias,
                 layout="ncdhw",
                 affine=None,
                 silu=apply_silu,
                 upsample=upsample,
-                residual=residual,
+                residual=res,
                 mx=mx,
             )
     hidden = array
     if norm is not None:
         hidden = group_norm_ncdhw(
-            hidden, norm[0], norm[1], num_groups=num_groups, eps=eps, apply_silu=apply_silu, mx=mx
+            hidden,
+            norm[0],
+            norm[1],
+            num_groups=num_groups,
+            eps=eps,
+            apply_silu=apply_silu,
+            mx=mx,
+            half=half,
         )
     elif apply_silu:
-        hidden = silu(hidden, mx)
+        hidden = (
+            silu(hidden.astype(mx.float32), mx).astype(mx.float16)
+            if half
+            else silu(hidden, mx)
+        )
     if upsample:
         hidden = upsample_nearest_ncdhw(hidden, mx=mx)
+    if half:
+        hidden_h = hidden if hidden.dtype == mx.float16 else hidden.astype(mx.float16)
+        weight_h = weight if weight.dtype == mx.float16 else weight.astype(mx.float16)
+        out = ops.conv3d_ncdhw(hidden_h, weight_h, None, padding=1, mx=mx).astype(mx.float32)
+        out = out + mx.reshape(bias, (*tuple(int(n) for n in bias.shape), 1, 1, 1))
+        if residual is not None:
+            out = residual.astype(mx.float32) + out
+        return out.astype(mx.float16)
     out = ops.conv3d_ncdhw(hidden, weight, None, padding=1, mx=mx)
     out = out + mx.reshape(bias, (*tuple(int(n) for n in bias.shape), 1, 1, 1))
     return out if residual is None else residual + out
@@ -331,17 +409,21 @@ def residual_block_ncdhw(
     mx: MlxRuntime,
     up: bool = False,
     down: bool = False,
+    half: bool = False,
 ) -> Array:
     """Fused counterpart of ``residual.residual_block_ncdhw`` (validated by the caller).
 
-    The time embedding projection joins conv1's bias per batch item; the skip
-    path, after its optional 1x1x1 projection, joins conv2's accumulator.
-    Average pooling does not commute with SiLU, so ``down`` blocks normalize
-    separately before pooling. The projection runs on the smaller grid: after
-    pooling, as in the source, and before nearest upsampling, which yields the
-    same values on an eighth of the voxels.
+    The time embedding projection stays in FP32 and joins conv1's bias per batch
+    item; the skip path, after its optional 1x1x1 projection, joins conv2's FP32
+    accumulator. Average pooling does not commute with SiLU, so ``down`` blocks
+    normalize separately before pooling. The projection runs on the smaller grid:
+    after pooling, as in the source, and before nearest upsampling, which yields
+    the same values on an eighth of the voxels.
     """
-    temb = linear(silu(emb, mx), weights["time_emb_proj.weight"], weights["time_emb_proj.bias"], mx)
+    emb_fp32 = emb if emb.dtype == mx.float32 else emb.astype(mx.float32)
+    temb = linear(
+        silu(emb_fp32, mx), weights["time_emb_proj.weight"], weights["time_emb_proj.bias"], mx
+    )
     bias1 = mx.reshape(weights["conv1.conv.bias"], (1, -1)) + temb
     norm1 = (weights["norm1.weight"], weights["norm1.bias"])
     project = int(x.shape[1]) != int(weights["conv1.conv.weight"].shape[0])
@@ -349,18 +431,21 @@ def residual_block_ncdhw(
     def project_skip(skip: Array) -> Array:
         """Project the residual skip when its channels require it."""
         if not project:
-            return skip
+            return skip.astype(mx.float16) if half and skip.dtype != mx.float16 else skip
         return pointwise_conv_ncdhw(
             skip,
             weights["skip_connection.conv.weight"],
             weights["skip_connection.conv.bias"],
             mx=mx,
+            half=half,
         )
 
     if down:
         skip = project_skip(avg_pool3d_ncdhw(x, mx=mx))
         hidden = avg_pool3d_ncdhw(
-            group_norm_ncdhw(x, *norm1, num_groups=num_groups, eps=eps, apply_silu=True, mx=mx),
+            group_norm_ncdhw(
+                x, *norm1, num_groups=num_groups, eps=eps, apply_silu=True, mx=mx, half=half
+            ),
             mx=mx,
         )
         hidden = norm_conv3d_ncdhw(
@@ -372,6 +457,7 @@ def residual_block_ncdhw(
             eps=eps,
             apply_silu=False,
             mx=mx,
+            half=half,
         )
     else:
         skip = project_skip(x)
@@ -387,6 +473,7 @@ def residual_block_ncdhw(
             apply_silu=True,
             upsample=up,
             mx=mx,
+            half=half,
         )
     return norm_conv3d_ncdhw(
         hidden,
@@ -398,6 +485,7 @@ def residual_block_ncdhw(
         apply_silu=True,
         residual=skip,
         mx=mx,
+        half=half,
     )
 
 
@@ -412,6 +500,7 @@ def vae_resblock_ncdhw(
     num_groups: int,
     eps: float,
     mx: MlxRuntime,
+    half: bool = False,
 ) -> Array:
     """Fused ``MaisiResBlock``: GN-SiLU-conv twice, with the skip in conv2's accumulator.
 
@@ -424,26 +513,46 @@ def vae_resblock_ncdhw(
     boundaries do not change any value.
     """
     # At the released CT resolution a single 64-channel feature map exceeds
-    # 2 GiB. The 64/128-channel NAX convolutions use unsplit tap reductions.
+    # 2 GiB in FP32. The 64/128-channel NAX convolutions use unsplit tap reductions.
     shape = state[0].shape
     hidden_probe = state[0] if shape[1] == 64 else state[0][:, :64]
     if (
         shape[0] == 1 and shape[1] in (64, 128) and conv1[0].shape[0] == 64
         and conv2[0].shape == (64, 64, 3, 3, 3) and num_groups == 32
         and math.prod(shape[2:]) * 64 * 4 >= _VAE_SLAB_THRESHOLD
-        and shape[3] * shape[4] % 4 == 0 and _use_nax(state[0], conv1[0], mx)
+        and shape[3] * shape[4] % 4 == 0 and _use_nax(state[0], conv1[0], mx, half=half)
         and native_group_norm_eligible(state[0], num_groups)
         and native_group_norm_eligible(hidden_probe, num_groups)
     ):
         return _slabbed_vae_resblock(
-            state, conv1, conv2, norm1, norm2, shortcut, num_groups=num_groups, eps=eps, mx=mx
+            state,
+            conv1,
+            conv2,
+            norm1,
+            norm2,
+            shortcut,
+            num_groups=num_groups,
+            eps=eps,
+            mx=mx,
+            half=half,
         )
     array = state.pop()
+    if half and array.dtype != mx.float16:
+        array = array.astype(mx.float16)
     hidden = norm_conv3d_ncdhw(
-        array, *conv1, norm=norm1, num_groups=num_groups, eps=eps, apply_silu=True, mx=mx
+        array,
+        *conv1,
+        norm=norm1,
+        num_groups=num_groups,
+        eps=eps,
+        apply_silu=True,
+        mx=mx,
+        half=half,
     )
     mx.eval(hidden)
-    skip = array if shortcut is None else conv3d_ncdhw(array, *shortcut, padding=0, mx=mx)
+    skip = (
+        array if shortcut is None else conv3d_ncdhw(array, *shortcut, padding=0, mx=mx, half=half)
+    )
     del array
     mx.eval(skip)
     output = norm_conv3d_ncdhw(
@@ -455,6 +564,7 @@ def vae_resblock_ncdhw(
         apply_silu=True,
         residual=skip,
         mx=mx,
+        half=half,
     )
     del hidden, skip
     mx.eval(output)
@@ -472,7 +582,7 @@ const float shift = float(anchor[ulong(g * GROUP_SIZE) * ANCHOR_STRIDE]);
 const ulong base = ulong(c) * CHANNEL_ELEMS + chunk * CHUNK;
 float s = 0.0f, ss = 0.0f;
 for (uint i = tid * 4; i < CHUNK; i += TG * 4) {
-  const float4 v = float4(*reinterpret_cast<const device vec<float, 4>*>(slab + base + i)) - shift;
+  const float4 v = float4(*reinterpret_cast<const device vec<T, 4>*>(slab + base + i)) - shift;
   s += v.x + v.y + v.z + v.w;
   ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
 }
@@ -515,6 +625,7 @@ def _slabbed_vae_resblock(
     num_groups: int,
     eps: float,
     mx: MlxRuntime,
+    half: bool = False,
 ) -> Array:
     """Run both 3x3x3 convolutions with one halo plane and whole-volume group statistics.
 
@@ -523,10 +634,12 @@ def _slabbed_vae_resblock(
     with the input and the hidden feature map.
     """
     source = state.pop()
+    if half and source.dtype != mx.float16:
+        source = source.astype(mx.float16)
     _, _, depth, height, width = (int(dim) for dim in source.shape)
     spans = [(start, min(start + 8, depth)) for start in range(0, depth, 8)]
     affine = group_norm_affine(source, *norm1, groups=num_groups, eps=eps, mx=mx)
-    packed = _pack(conv1[0], upsample=False, mx=mx)
+    packed = _pack(conv1[0], upsample=False, mx=mx, half=half)
     channels = conv1[0].shape[0]
     group_size = channels // num_groups
     plane_elems = height * width
@@ -557,7 +670,11 @@ def _slabbed_vae_resblock(
             )
             part = partial_kernel(
                 inputs=[slab, pending[0], dims],
-                template=[("CHUNK", GROUP_NORM_CHUNK), ("TG", GROUP_NORM_THREADS)],
+                template=[
+                    ("T", slab.dtype),
+                    ("CHUNK", GROUP_NORM_CHUNK),
+                    ("TG", GROUP_NORM_THREADS),
+                ],
                 grid=(GROUP_NORM_THREADS * chunks, channels, 1),
                 threadgroup=(GROUP_NORM_THREADS, 1, 1),
                 output_shapes=[(num_groups, group_size, chunks, 2)],
@@ -600,7 +717,7 @@ def _slabbed_vae_resblock(
             affines.append(factors)
             del group
         affine = mx.concatenate(affines)
-    packed = _pack(conv2[0], upsample=False, mx=mx)
+    packed = _pack(conv2[0], upsample=False, mx=mx, half=half)
     previous_edge: Array | None = None
     finished: list[Array] = []
     for start, stop in spans:
@@ -611,7 +728,7 @@ def _slabbed_vae_resblock(
         left, right = max(0, start - 1), min(depth, stop + 1)
         skip = source[:, :, left:right]
         if shortcut is not None:
-            skip = pointwise_conv_ncdhw(skip, *shortcut, mx=mx)
+            skip = pointwise_conv_ncdhw(skip, *shortcut, mx=mx, half=half)
         window = _core_nax_conv3d(
             mx.concatenate(neighbors, axis=2), packed, conv2[1],
             layout="ncdhw", affine=affine, silu=True, residual=skip, mx=mx,
@@ -627,7 +744,9 @@ def _slabbed_vae_resblock(
     return result
 
 
-def trilinear_conv3d_ncdhw(array: Array, weight: Array, bias: Array, *, mx: MlxRuntime) -> Array:
+def trilinear_conv3d_ncdhw(
+    array: Array, weight: Array, bias: Array, *, mx: MlxRuntime, half: bool = False
+) -> Array:
     """Padding-1 3x3x3 convolution of the source VAE's trilinear 2x upsampling of ``array``.
 
     On the NAX path the upsampling is computed while packing the convolution
@@ -635,11 +754,20 @@ def trilinear_conv3d_ncdhw(array: Array, weight: Array, bias: Array, *, mx: MlxR
     eight-times-larger upsampled tensor is never stored and the values match
     the materialized sequence used elsewhere.
     """
-    if _use_nax(array, weight, mx):
+    if _use_nax(array, weight, mx, half=half):
+        x = array.astype(mx.float16) if half and array.dtype != mx.float16 else array
         return _core_nax_conv3d(
-            array, _pack(weight, upsample=False, mx=mx), bias, layout="ncdhw", trilinear=True, mx=mx
+            x,
+            _pack(weight, upsample=False, mx=mx, half=half),
+            bias,
+            layout="ncdhw",
+            trilinear=True,
+            mx=mx,
         )
-    return conv3d_ncdhw(upsample_trilinear_ncdhw(array, mx=mx), weight, bias, padding=1, mx=mx)
+    source = array if array.dtype == mx.float32 else array.astype(mx.float32)
+    return conv3d_ncdhw(
+        upsample_trilinear_ncdhw(source, mx=mx), weight, bias, padding=1, mx=mx, half=half
+    )
 
 
 def self_attention_tokens(
@@ -652,21 +780,43 @@ def self_attention_tokens(
     mx: MlxRuntime,
     prefix: str = "attn",
     qkv_bias: bool = True,
+    half: bool = False,
 ) -> Array:
     """Q/K/V projections, multi-head self-attention and optional ``out_proj`` on ``(B, L, C)``.
 
     ``prefix`` names the projection weights (``{prefix}.to_q.weight`` and so on);
-    ``qkv_bias=False`` projects without Q/K/V biases.
+    ``qkv_bias=False`` projects without Q/K/V biases. Under ``half=True``
+    projections run in FP16 and eligible 32-wide self-attention uses the NAX
+    1-MMA FP16 flash kernel (with FP32 online softmax and accumulation).
     """
-    query, key, value = (
-        linear(
-            tokens,
-            weights[f"{prefix}.to_{name}.weight"],
-            weights[f"{prefix}.to_{name}.bias"] if qkv_bias else None,
-            mx,
+    if half:
+        tok = tokens if tokens.dtype == mx.float16 else tokens.astype(mx.float16)
+
+        def project(array: Array, weight: Array, bias: Array | None) -> Array:
+            w = weight if weight.dtype == mx.float16 else weight.astype(mx.float16)
+            b = None if bias is None else (
+                bias if bias.dtype == mx.float16 else bias.astype(mx.float16)
+            )
+            return linear(array, w, b, mx)
+
+        query, key, value = (
+            project(
+                tok,
+                weights[f"{prefix}.to_{name}.weight"],
+                weights[f"{prefix}.to_{name}.bias"] if qkv_bias else None,
+            )
+            for name in ("q", "k", "v")
         )
-        for name in ("q", "k", "v")
-    )
+    else:
+        query, key, value = (
+            linear(
+                tokens,
+                weights[f"{prefix}.to_{name}.weight"],
+                weights[f"{prefix}.to_{name}.bias"] if qkv_bias else None,
+                mx,
+            )
+            for name in ("q", "k", "v")
+        )
     if flash_eligible(query, key, heads, mx, disable_env=_NAX_DISABLE_ENV):
         merged = flash_attention(
             query, key, value, heads=heads, scale=scale, disable_env=_NAX_DISABLE_ENV, mx=mx
@@ -685,9 +835,12 @@ def self_attention_tokens(
         )
         merged = mx.reshape(mx.transpose(attended, (0, 2, 1, 3)), (batch, length, channels))
     if include_fc:
-        merged = linear(
-            merged, weights[f"{prefix}.out_proj.weight"], weights[f"{prefix}.out_proj.bias"], mx
-        )
+        out_w = weights[f"{prefix}.out_proj.weight"]
+        out_b = weights[f"{prefix}.out_proj.bias"]
+        if half:
+            out_w = out_w if out_w.dtype == mx.float16 else out_w.astype(mx.float16)
+            out_b = out_b if out_b.dtype == mx.float16 else out_b.astype(mx.float16)
+        merged = linear(merged, out_w, out_b, mx)
     return merged
 
 

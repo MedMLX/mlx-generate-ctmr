@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from medmlx_core import ops
 from medmlx_core.layout import require_ncdhw
 
-from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32
 
 _WEIGHT_KEYS = (
     "norm1.weight",
@@ -76,6 +76,10 @@ def residual_block_ncdhw(
             raise ValueError("residual skip weights missing: " + ", ".join(skip_missing))
     if arithmetic is fast_fp32:
         return fast_fp32.residual_block_ncdhw(
+            x, emb, weights, num_groups=num_groups, eps=eps, mx=mx, up=up, down=down
+        )
+    if arithmetic is fast_fp16:
+        return fast_fp16.residual_block_ncdhw(
             x, emb, weights, num_groups=num_groups, eps=eps, mx=mx, up=up, down=down
         )
 

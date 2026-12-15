@@ -14,9 +14,9 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core.layout import require_ncdhw
-from medmlx_core.maisi import MAISI_LABELS
 
 from mlx_generate_ctmr.decode import (
+    DEFAULT_LABEL_CHANNEL_CHUNK,
     DEFAULT_MODE,
     DEFAULT_OVERLAP,
     DEFAULT_ROI_SIZE,
@@ -24,6 +24,7 @@ from mlx_generate_ctmr.decode import (
     sliding_window_decode_labels_ncdhw,
     sliding_window_decode_ncdhw,
 )
+from mlx_generate_ctmr.maisi import MAISI_LABELS
 from mlx_generate_ctmr.mask_vae import (
     MASK_LOGIT_CHANNELS,
     PRODUCTION_MASK_VAE_CONSTRUCTOR,
@@ -194,6 +195,7 @@ def sliding_window_decode_mask_labels_ncdhw(
     sigma_scale: float = DEFAULT_SIGMA_SCALE,
     mode: str = DEFAULT_MODE,
     scale_factor: float | None = None,
+    channel_chunk_size: int | None = DEFAULT_LABEL_CHANNEL_CHUNK,
 ) -> Array:
     """Decode mask latents directly to canonical labels slab-by-slab without holding full logits."""
     require_ncdhw(latent, name="mask decode latent")
@@ -212,6 +214,7 @@ def sliding_window_decode_mask_labels_ncdhw(
         mode=mode,
         scale_factor=scale_factor,
         arithmetic=vae_arithmetic(),
+        channel_chunk_size=channel_chunk_size,
     )
 
 

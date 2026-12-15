@@ -19,9 +19,9 @@ from medmlx_core.layout import (
 )
 from medmlx_core.ops import linear
 
-from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32
 from mlx_generate_ctmr.attention_budget import query_chunk_size
-from mlx_generate_ctmr.precision import active_precision, unet_arithmetic
+from mlx_generate_ctmr.precision import active_precision, is_fast_precision, unet_arithmetic
 
 # Attention here is dense: it builds a (tokens x tokens) score matrix per head.
 # Inputs above 32**3 tokens are refused before allocating, and queries are
@@ -140,6 +140,12 @@ def spatial_attention_ncdhw(
             tokens, weights, heads=heads, scale=scale, include_fc=include_fc, mx=mx
         )
         return x + tokens_to_ncdhw(merged, spatial, mx)
+    if arithmetic is fast_fp16:
+        merged = fast_fp16.self_attention_tokens(
+            tokens, weights, heads=heads, scale=scale, include_fc=include_fc, mx=mx
+        )
+        x_h = x if x.dtype == mx.float16 else x.astype(mx.float16)
+        return x_h + tokens_to_ncdhw(merged, spatial, mx)
     merged = _attention_tokens(
         tokens,
         tokens,
@@ -169,7 +175,7 @@ def project_mask_context(
     context: Array, weights: Mapping[str, Array], mx: MlxRuntime,
 ) -> Array | tuple[Array, Array]:
     """Evaluate the anatomy-dependent part of one transformer's cross-attention."""
-    if active_precision() == "fast-fp32" and context.shape[1] == 1:
+    if is_fast_precision() and context.shape[1] == 1:
         return _single_token_bias(context, weights, mx)
     prefix = "transformer_blocks.0.attn2"
     return (
@@ -226,8 +232,10 @@ def spatial_transformer_ncdhw(
     channels = int(x.shape[1])
     heads, scale = _heads_and_scale(channels, num_head_channels)
 
-    fast = active_precision() == "fast-fp32"
-    arithmetic = fast_fp32 if fast else ops
+    mode = active_precision()
+    fast = mode != "source-fp32"
+    half = mode == "fast-fp16"
+    arithmetic = fast_fp16 if half else (fast_fp32 if fast else ops)
     hidden = arithmetic.group_norm_ncdhw(
         x,
         weights["norm.weight"],
@@ -252,7 +260,7 @@ def spatial_transformer_ncdhw(
         mx=mx,
     )
     if fast:
-        attended = fast_fp32.self_attention_tokens(
+        attended = (fast_fp16 if half else fast_fp32).self_attention_tokens(
             self_input,
             weights,
             heads=heads,
@@ -282,6 +290,8 @@ def spatial_transformer_ncdhw(
         if bias is None:
             bias = _single_token_bias(context, weights, mx)
         assert not isinstance(bias, tuple)
+        if half and bias.dtype != mx.float16:
+            bias = bias.astype(mx.float16)
         tokens = bias + tokens
     else:
         cross_input = _layer_norm(
@@ -291,22 +301,22 @@ def spatial_transformer_ncdhw(
             mx=mx,
         )
         assert projected_context is None or isinstance(projected_context, tuple)
-        tokens = (
-            _attention_tokens(
-                cross_input,
-                context if context is not None else cross_input,
-                weights,
-                prefix="transformer_blocks.0.attn2",
-                heads=heads,
-                scale=scale,
-                qkv_bias=False,
-                include_fc=True,
-                allow_query_chunking=False,
-                projected_kv=projected_context,
-                mx=mx,
-            )
-            + tokens
+        cross_attended = _attention_tokens(
+            cross_input,
+            context if context is not None else cross_input,
+            weights,
+            prefix="transformer_blocks.0.attn2",
+            heads=heads,
+            scale=scale,
+            qkv_bias=False,
+            include_fc=True,
+            allow_query_chunking=False,
+            projected_kv=projected_context,
+            mx=mx,
         )
+        if half and cross_attended.dtype != mx.float16:
+            cross_attended = cross_attended.astype(mx.float16)
+        tokens = cross_attended + tokens
 
     ff_input = _layer_norm(
         tokens,
@@ -333,7 +343,8 @@ def spatial_transformer_ncdhw(
         padding=0,
         mx=mx,
     )
-    return x + hidden
+    x_res = x if not half or x.dtype == mx.float16 else x.astype(mx.float16)
+    return x_res + hidden
 
 
 def geglu(
@@ -350,6 +361,11 @@ def geglu(
     from importlib import import_module
 
     activations = cast("NeuralRuntime", import_module("mlx.nn"))
+    if array.dtype == mx.float16:
+        weight1 = weight1 if weight1.dtype == mx.float16 else weight1.astype(mx.float16)
+        bias1 = bias1 if bias1.dtype == mx.float16 else bias1.astype(mx.float16)
+        weight2 = weight2 if weight2.dtype == mx.float16 else weight2.astype(mx.float16)
+        bias2 = bias2 if bias2.dtype == mx.float16 else bias2.astype(mx.float16)
     projected = linear(array, weight1, bias1, mx)
     channels = int(projected.shape[-1])
     if channels % 2 != 0:
@@ -433,7 +449,12 @@ def _bias(weights: Mapping[str, Array], prefix: str, *, qkv_bias: bool) -> Array
 
 def _layer_norm(array: Array, weight: Array, bias: Array, *, mx: MlxRuntime) -> Array:
     # Pinned transformer LayerNorm uses Torch's default, independent of GroupNorm.
+    # MLX fast.layer_norm accumulates statistics in FP32 and matches weight/bias dtype.
     """Apply the source transformer layer norm with epsilon 1e-5."""
+    if array.dtype == mx.float16:
+        w = weight if weight.dtype == mx.float16 else weight.astype(mx.float16)
+        b = bias if bias.dtype == mx.float16 else bias.astype(mx.float16)
+        return mx.fast.layer_norm(array, eps=1e-5, weight=w, bias=b)
     return mx.fast.layer_norm(array, eps=1e-5, weight=weight, bias=bias)
 
 

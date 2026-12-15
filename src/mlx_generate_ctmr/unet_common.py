@@ -20,7 +20,7 @@ from medmlx_core import ops
 from medmlx_core.layout import require_ncdhw
 from medmlx_core.ops import concat_channels_ncdhw
 
-from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32
 from mlx_generate_ctmr.embed import silu_mlp
 from mlx_generate_ctmr.residual import residual_block_ncdhw
 
@@ -137,7 +137,7 @@ def upsample_conv_ncdhw(
     """
     weight = required_weight(weights, f"{prefix}.postconv.conv.weight")
     bias = required_weight(weights, f"{prefix}.postconv.conv.bias")
-    if arithmetic is fast_fp32:
+    if arithmetic is fast_fp32 or arithmetic is fast_fp16:
         # Folds the nearest upsampling into the weights instead of forming it.
         return fast_fp32.norm_conv3d_ncdhw(
             x,
@@ -149,6 +149,7 @@ def upsample_conv_ncdhw(
             apply_silu=False,
             upsample=True,
             mx=mx,
+            half=arithmetic is fast_fp16,
         )
     hidden = arithmetic.upsample_nearest_ncdhw(x, mx=mx)
     return arithmetic.conv3d_ncdhw(hidden, weight, bias, padding=1, mx=mx)
@@ -167,9 +168,11 @@ def apply_out_head(
     norm = (required_weight(weights, "out.0.weight"), required_weight(weights, "out.0.bias"))
     out_weight = required_weight(weights, "out.2.conv.weight")
     out_bias = required_weight(weights, "out.2.conv.bias")
-    if arithmetic is fast_fp32:
+    if arithmetic is fast_fp32 or arithmetic is fast_fp16:
+        # Final UNet head stays in FP32 so scheduler arithmetic receives FP32 outputs.
+        hidden_fp32 = hidden if hidden.dtype == mx.float32 else hidden.astype(mx.float32)
         return fast_fp32.norm_conv3d_ncdhw(
-            hidden,
+            hidden_fp32,
             out_weight,
             out_bias,
             norm=norm,
@@ -252,7 +255,10 @@ def run_down_blocks(
             )
         for residual in extras:
             require_ncdhw(residual, name="unet down residual")
-        skips = [skip + residual for skip, residual in zip(skips, extras, strict=True)]
+        skips = [
+            skip + (residual if residual.dtype == skip.dtype else residual.astype(skip.dtype))
+            for skip, residual in zip(skips, extras, strict=True)
+        ]
         # MONAI's in-place addition also updates h, which aliases the last skip.
         hidden = skips[-1]
     return hidden, skips

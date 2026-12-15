@@ -123,8 +123,9 @@ def _sample_owned_image_latent(
     mx.eval(*unet.values())
     loaded = time.perf_counter() - started
     try:
-        if active_precision() == "fast-fp32":
-            prepare_unet_weights(unet, mx)
+        mode = active_precision()
+        if mode != "source-fp32":
+            prepare_unet_weights(unet, mx, half=mode == "fast-fp16")
         sampled = sample_image_latent_ncdhw(
             size, spacing, configuration=config.name, modality=modality,
             guidance_scale=guidance, guidance_execution=guidance_execution,
@@ -296,9 +297,6 @@ def run_image(request: ImageRequest, *, weights_path: PathArg) -> RunResult[str]
     )
 
 
-_STAGE_CACHE_LIMIT = 512 << 20
-
-
 def _execute_image(
     destination: Path,
     directory: Path,
@@ -322,41 +320,41 @@ def _execute_image(
     if sampling, validation or saving fails.
     """
     from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
+    from mlx_generate_ctmr.medmlx import bounded_stage_cache_limit
 
     started = time.perf_counter()
     mx = import_mlx()
-    previous_cache_limit = mx.set_cache_limit(_STAGE_CACHE_LIMIT)
-    mx.reset_peak_memory()
     vae: dict[str, Array] = {}
-    try:
-        sampled, diffusion_load_s = _sample_owned_image_latent(
-            directory, config, mx, size=size, spacing=spacing, modality=modality,
-            guidance=guidance, guidance_execution=guidance_execution,
-            seed=seed, num_inference_steps=num_inference_steps,
-        )
-        mx.clear_cache()
-        factor = sampled.scale_factor
-        load_started = time.perf_counter()
-        vae, _ = _load_image_network(directory, config, "vae", mx)
-        mx.eval(*vae.values())
-        vae_load_s = time.perf_counter() - load_started
-        result = decode_image_latent_ncdhw(
-            sampled, vae_weights=vae, vae_constructor=constructor,
-            mx=mx, roi=roi, overlap=overlap,
-        )
-        mx.clear_cache()
-        if result.image.shape != (1, 1, *size) or result.image.dtype != np.int16:
-            raise ValueError("image-only output does not match the requested grid/int16 dtype")
-        publish({
-            destination: lambda staged: write_volume(
-                staged, result.image[0, 0], result.affine, dtype=np.int16
+    with bounded_stage_cache_limit(mx):
+        mx.reset_peak_memory()
+        try:
+            sampled, diffusion_load_s = _sample_owned_image_latent(
+                directory, config, mx, size=size, spacing=spacing, modality=modality,
+                guidance=guidance, guidance_execution=guidance_execution,
+                seed=seed, num_inference_steps=num_inference_steps,
             )
-        })
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise ModelExecutionError(f"NV-Generate-{config.name} MLX failed: {exc}") from exc
-    finally:
-        drop_packed_weights(vae.values())
-        mx.set_cache_limit(previous_cache_limit)
+            mx.clear_cache()
+            factor = sampled.scale_factor
+            load_started = time.perf_counter()
+            vae, _ = _load_image_network(directory, config, "vae", mx)
+            mx.eval(*vae.values())
+            vae_load_s = time.perf_counter() - load_started
+            result = decode_image_latent_ncdhw(
+                sampled, vae_weights=vae, vae_constructor=constructor,
+                mx=mx, roi=roi, overlap=overlap,
+            )
+            mx.clear_cache()
+            if result.image.shape != (1, 1, *size) or result.image.dtype != np.int16:
+                raise ValueError("image-only output does not match the requested grid/int16 dtype")
+            publish({
+                destination: lambda staged: write_volume(
+                    staged, result.image[0, 0], result.affine, dtype=np.int16
+                )
+            })
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ModelExecutionError(f"NV-Generate-{config.name} MLX failed: {exc}") from exc
+        finally:
+            drop_packed_weights(vae.values())
     return {
         "outputs": {"image": destination.as_posix()},
         "artifacts": {

@@ -27,10 +27,9 @@ from dataclasses import dataclass
 
 import numpy as np
 from medmlx_core.layout import require_ncdhw
-from medmlx_core.maisi import MAISI_LABELS
 from medmlx_core.ops import as_fp32
 
-from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32
 from mlx_generate_ctmr.condition import (
     binarize_labels_ncdhw,
     modality_class_labels,
@@ -47,6 +46,7 @@ from mlx_generate_ctmr.decode import (
     sliding_window_decode_ncdhw,
     to_hu_ncdhw,
 )
+from mlx_generate_ctmr.maisi import MAISI_LABELS
 from mlx_generate_ctmr.maisi_mlx_weights import MASK_AUTOENCODER_SCALE_FACTOR
 from mlx_generate_ctmr.precision import vae_arithmetic
 from mlx_generate_ctmr.rflow import (
@@ -218,9 +218,11 @@ def sample_ct_latent_ncdhw(
     from mlx_generate_ctmr.precision import unet_arithmetic
 
     try:
-        if unet_arithmetic() is fast_fp32:
-            fast_fp32.prepare_unet_weights(unet_weights, mx)
-            fast_fp32.prepare_unet_weights(controlnet_weights, mx)
+        arith = unet_arithmetic()
+        if arith is fast_fp32 or arith is fast_fp16:
+            half = arith is fast_fp16
+            fast_fp32.prepare_unet_weights(unet_weights, mx, half=half)
+            fast_fp32.prepare_unet_weights(controlnet_weights, mx, half=half)
         conditioning_embedding = encode_controlnet_condition_ncdhw(
             cond, controlnet_weights, constructor=controlnet_constructor, mx=mx
         )
@@ -355,13 +357,16 @@ def _ct_velocity(
         int(conditioning_embedding.shape[4]),
     )
     batch = int(conditioning_embedding.shape[0])
+    arith = unet_arithmetic()
+    exact = arith is fast_fp32
     can_compile = (
-        unet_arithmetic() is fast_fp32
+        (arith is fast_fp32 or arith is fast_fp16)
         and fast_fp32.unet_fits_single_slab(
             batch=batch,
             spatial=latent_spatial,
             in_channels=int(unet_constructor["in_channels"]),
             channels=int_sequence(unet_constructor["num_channels"], name="num_channels"),
+            exact=exact,
         )
         and fast_fp32.unet_fits_single_slab(
             batch=batch,
@@ -369,6 +374,7 @@ def _ct_velocity(
             in_channels=int(controlnet_constructor["in_channels"]),
             channels=int_sequence(controlnet_constructor["num_channels"], name="num_channels"),
             has_decoder=False,
+            exact=exact,
         )
     )
     compiled_step = mx.compile(_step) if can_compile else _step

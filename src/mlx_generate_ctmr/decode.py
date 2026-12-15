@@ -19,7 +19,7 @@ import numpy as np
 from medmlx_core import ops
 from medmlx_core.layout import require_ncdhw
 
-from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32
 from mlx_generate_ctmr.maisi_mlx_weights import MASK_AUTOENCODER_SCALE_FACTOR
 from mlx_generate_ctmr.vae import decode_vae_ncdhw
 
@@ -29,6 +29,7 @@ DEFAULT_ROI_SIZE: tuple[int, int, int] = (48, 48, 64)
 DEFAULT_OVERLAP = 0.6666
 DEFAULT_SIGMA_SCALE = 0.125
 DEFAULT_MODE = "gaussian"
+DEFAULT_LABEL_CHANNEL_CHUNK = 16
 Z_SCALE = 4
 
 
@@ -72,19 +73,32 @@ def gaussian_importance_ncdhw(
 
 
 def _decoded_label_mlx_sink(
-    output: NDArray[np.int32], lookup_mx: Array, c_channels: int, mx: MlxRuntime
+    output: NDArray[np.int32], lookup_np: NDArray[np.int32], invalid_label: int
 ) -> Callable[[int, int, Array], None]:
-    """Argmax finalized slabs on Metal via lookup table without exporting logits to host."""
-    n = output.shape[0]
+    """Remap reduced uint16 class-index slabs from Metal directly into int32 host labels."""
 
-    def write(_image: int, first: int, values: Array) -> None:
-        _, depth, height, width = values.shape
-        scores = mx.reshape(values, (n, c_channels, depth, height, width))
-        labels = lookup_mx[mx.argmax(scores, axis=1)]
-        mx.eval(labels)
-        output[:, 0, first : first + depth] = np.asarray(labels, dtype=np.int32)
+    def write(image: int, first: int, slab: Array) -> None:
+        indices = np.asarray(slab, dtype=np.uint16)
+        if np.any(indices == invalid_label):
+            raise ValueError("invalid count or non-finite logit during mask label reduction")
+        output[image, 0, first : first + indices.shape[0]] = lookup_np[indices]
 
     return write
+
+
+def _scale_slices(parts: Sequence[slice], z_scale: int) -> tuple[slice, ...]:
+    """Map half-open latent cell intervals to their decoded voxels."""
+    return tuple(slice(s.start * z_scale, s.stop * z_scale) for s in parts)
+
+
+def _check_channel_chunk_size(channel_chunk_size: int | None) -> None:
+    """Validate optional channel-chunk size for label slab accumulation."""
+    if channel_chunk_size is not None and (
+        type(channel_chunk_size) is not int or channel_chunk_size < 1
+    ):
+        raise ValueError(
+            f"channel_chunk_size must be a positive integer or None; got {channel_chunk_size!r}"
+        )
 
 
 def _run_sliding_window_accumulate(
@@ -97,10 +111,7 @@ def _run_sliding_window_accumulate(
     sigma_scale: float,
     mode: str,
     z_scale: int,
-    make_output: Callable[
-        [int, int, tuple[int, ...]],
-        tuple[SlabSink | None, Callable[[int, int, Array], None] | None, object],
-    ],
+    make_output: Callable[[int, int, tuple[int, ...]], tuple[SlabSink, object]],
 ) -> object:
     from medmlx_core.sliding_window import MlxSlabAccumulator, dense_patch_slices
 
@@ -122,51 +133,129 @@ def _run_sliding_window_accumulate(
     out_dims = tuple(int(size) * z_scale for size in latent.shape[2:])
     result_obj: object = None
     slab: MlxSlabAccumulator | None = None
-    expanded = False
-
-    def scale_slices(parts: Sequence[slice]) -> tuple[slice, ...]:
-        """Map half-open latent cell intervals to their decoded voxels."""
-        return tuple(slice(s.start * z_scale, s.stop * z_scale) for s in parts)
-
-    for window in windows:
-        pred = predict(padded[(slice(None), slice(None), *window)])
-        require_ncdhw(pred, name="sliding-window prediction")
-        _require_output_scale(pred, roi_size, z_scale)
-        if slab is None:
-            n, c = int(pred.shape[0]), int(pred.shape[1])
-            host_sink, mlx_sink, result_obj = make_output(n, c, out_dims)
-            expanded = mlx_sink is not None
-            if expanded:
-                # Preserve NCDHW logits and expand only the shared Gaussian.
-                # Transposing 125 score maps makes a second 4.4 GiB window.
-                for axis in (2, 3, 4):
-                    weights = mx.repeat(weights, z_scale, axis=axis)
-            slab = MlxSlabAccumulator(
-                tuple(v * z_scale for v in spatial) if expanded else spatial,
-                tuple(v * z_scale for v in roi_size) if expanded else roi_size,
-                scale_slices(crop) if expanded else crop,
-                n * c if expanded else n * c * z_scale**3,
-                weights[0, 0],
-                host_sink,
-                mlx_sink=mlx_sink,
-            )
-        if expanded:
-            window = scale_slices(window)
-            channels = mx.reshape(pred, (-1, *weights.shape[2:]))
-        else:
+    try:
+        for window in windows:
+            pred = predict(padded[(slice(None), slice(None), *window)])
+            require_ncdhw(pred, name="sliding-window prediction")
+            _require_output_scale(pred, roi_size, z_scale)
+            if slab is None:
+                n, c = int(pred.shape[0]), int(pred.shape[1])
+                host_sink, result_obj = make_output(n, c, out_dims)
+                slab = MlxSlabAccumulator(
+                    spatial,
+                    roi_size,
+                    crop,
+                    n * c * z_scale**3,
+                    weights[0, 0],
+                    host_sink,
+                )
             blocks = _decoded_blocks(pred, roi_size, z_scale, mx)
             channels = mx.reshape(mx.transpose(blocks, (0, 1, 3, 5, 7, 2, 4, 6)), (-1, *roi_size))
             del blocks
-        weighted = channels * weights[0, 0]
-        # Drop the window's references before evaluating the accumulator
-        # so MLX can reuse each buffer as its last consumer runs.
-        del channels, pred
-        slab.add(0, window, weighted)
-        del weighted
-    if slab is None or result_obj is None:
-        raise ValueError("sliding window produced no patches")
-    slab.finish()
+            weighted = channels * weights[0, 0]
+            # Drop the window's references before evaluating the accumulator
+            # so MLX can reuse each buffer as its last consumer runs.
+            del channels, pred
+            slab.add(0, window, weighted)
+            del weighted
+        if slab is None or result_obj is None:
+            raise ValueError("sliding window produced no patches")
+        slab.finish()
+    finally:
+        if slab is not None:
+            slab.close()
     return result_obj
+
+
+def _run_sliding_window_labels(
+    latent: Array,
+    predict: Callable[[Array], Array],
+    *,
+    lookup_np: NDArray[np.int32],
+    mx: MlxRuntime,
+    roi: Sequence[int],
+    overlap: float,
+    sigma_scale: float,
+    mode: str,
+    z_scale: int,
+    channel_chunk_size: int | None,
+) -> NDArray[np.int32]:
+    """Blend overlapping decoded logit windows and reduce to canonical int32 labels.
+
+    When ``channel_chunk_size`` is set, the FP32 blending ring lives in
+    ``MlxSlabAccumulator``'s file-backed workspace and weighting plus Metal
+    label reduction stream ``channel_chunk_size`` channels at a time so 125-class
+    mask decode never allocates a monolithic 5.9 GiB ring or 4.4 GiB weighted copy.
+    """
+    from medmlx_core.sliding_window import INVALID_LABEL, MlxSlabAccumulator, dense_patch_slices
+
+    require_ncdhw(latent, name="sliding-window latent")
+    if mode != DEFAULT_MODE:
+        raise ValueError(f"from-mask dest mode is {DEFAULT_MODE!r}; got {mode!r}")
+    if int(z_scale) != Z_SCALE:
+        raise ValueError(f"image VAE dest z_scale is {Z_SCALE}; got {z_scale}")
+    _check_channel_chunk_size(channel_chunk_size)
+    roi_size = _check_roi(roi)
+    _check_overlap(overlap)
+    num_classes = len(lookup_np)
+    if num_classes < 1 or num_classes >= INVALID_LABEL:
+        raise ValueError(
+            f"label decode supports 1..{INVALID_LABEL - 1} classes; got {num_classes}"
+        )
+    padded, pads = _pad_latent_to_roi(latent, roi_size, mx)
+    spatial = (int(padded.shape[2]), int(padded.shape[3]), int(padded.shape[4]))
+    interval = scan_interval(spatial, roi_size, overlap)
+    windows = dense_patch_slices(spatial, roi_size, interval)
+    weights = gaussian_importance_ncdhw(roi_size, mx=mx, sigma_scale=sigma_scale)
+    # Preserve NCDHW logits and expand only the shared Gaussian.
+    for axis in (2, 3, 4):
+        weights = mx.repeat(weights, z_scale, axis=axis)
+    importance = weights[0, 0]
+    crop = tuple(
+        slice(before, size - after) for size, (before, after) in zip(spatial, pads, strict=True)
+    )
+    out_dims = tuple(int(size) * z_scale for size in latent.shape[2:])
+    batch = int(padded.shape[0])
+    output = np.empty((batch, 1, *out_dims), dtype=np.int32)
+    write_labels = _decoded_label_mlx_sink(output, lookup_np, INVALID_LABEL)
+    label_ids = mx.arange(num_classes, dtype=mx.uint16)
+    slab: MlxSlabAccumulator | None = None
+    try:
+        for image in range(batch):
+            for window in windows:
+                pred = predict(padded[(slice(image, image + 1), slice(None), *window)])
+                require_ncdhw(pred, name="sliding-window prediction")
+                _require_output_scale(pred, roi_size, z_scale)
+                c = int(pred.shape[1])
+                if c != num_classes:
+                    raise ValueError(
+                        f"mask decode logits must have {num_classes} channels; got {c}"
+                    )
+                if slab is None:
+                    slab = MlxSlabAccumulator(
+                        tuple(v * z_scale for v in spatial),
+                        tuple(v * z_scale for v in roi_size),
+                        _scale_slices(crop, z_scale),
+                        c,
+                        importance,
+                        mlx_sink=write_labels,
+                        label_ids=label_ids,
+                        channel_chunk_size=channel_chunk_size,
+                    )
+                scaled_window = _scale_slices(window, z_scale)
+                # Use mx.squeeze (zero-copy view) rather than pred[0], which in MLX 0.32
+                # materializes a second 4.4 GiB buffer on the first channel-chunk slice.
+                logits_cdhw = mx.squeeze(pred, axis=0)
+                del pred
+                slab.add(image, scaled_window, logits_cdhw, apply_importance=True)
+                del logits_cdhw
+        if slab is None:
+            raise ValueError("sliding window produced no patches")
+        slab.finish()
+    finally:
+        if slab is not None:
+            slab.close()
+    return output
 
 
 def sliding_window_ncdhw(
@@ -185,10 +274,10 @@ def sliding_window_ncdhw(
 
     def make_logits(
         n: int, c: int, out_dims: tuple[int, ...]
-    ) -> tuple[SlabSink | None, Callable[[int, int, Array], None] | None, NDArray[np.float32]]:
+    ) -> tuple[SlabSink, NDArray[np.float32]]:
         arr = np.empty((n, c, *out_dims), dtype=np.float32)
         holder.append(arr)
-        return _decoded_slab_sink(arr, z_scale), None, arr
+        return _decoded_slab_sink(arr, z_scale), arr
 
     _run_sliding_window_accumulate(
         latent,
@@ -262,8 +351,13 @@ def sliding_window_decode_ncdhw(
         )
         return decoded
 
-    # fast_fp32 runs internal mx.eval boundaries to cap full-res memory; pure ops/source_vae do not.
-    decode_fn = _decode_window if arithmetic is fast_fp32 else mx.compile(_decode_window)
+    # fast_fp32/fast_fp16 run internal mx.eval boundaries to cap full-res memory;
+    # pure ops/source_vae do not.
+    decode_fn = (
+        _decode_window
+        if arithmetic is fast_fp32 or arithmetic is fast_fp16
+        else mx.compile(_decode_window)
+    )
 
     spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
     if all(size <= window for size, window in zip(spatial, roi_size, strict=True)):
@@ -296,10 +390,18 @@ def sliding_window_decode_labels_ncdhw(
     mode: str = DEFAULT_MODE,
     scale_factor: float | None = None,
     arithmetic: VaeArithmetic = ops,
+    channel_chunk_size: int | None = DEFAULT_LABEL_CHANNEL_CHUNK,
 ) -> Array:
-    """Decode latents directly to canonical int32 labels slab-by-slab without full logits."""
+    """Decode latents directly to canonical int32 labels slab-by-slab without full logits.
+
+    ``channel_chunk_size`` defaults to ``DEFAULT_LABEL_CHANNEL_CHUNK`` (16) so
+    tiled 125-class blending keeps the score ring in a file-backed workspace and
+    reduces on Metal one channel chunk at a time; pass ``None`` for a monolithic
+    Metal score ring.
+    """
     require_ncdhw(latent, name="vae latent")
     roi_size = _check_roi(roi)
+    _check_channel_chunk_size(channel_chunk_size)
     scaled = _maybe_scale_latent(latent, scale_factor, mx)
     lookup_np = np.asarray(label_id_map, dtype=np.int32)
     lookup_mx = mx.array(lookup_np, dtype=mx.int32)
@@ -310,38 +412,37 @@ def sliding_window_decode_labels_ncdhw(
         )
         return decoded
 
-    decode_fn = _decode_window if arithmetic is fast_fp32 else mx.compile(_decode_window)
+    decode_fn = (
+        _decode_window
+        if arithmetic is fast_fp32 or arithmetic is fast_fp16
+        else mx.compile(_decode_window)
+    )
     spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
     if all(size <= window for size, window in zip(spatial, roi_size, strict=True)):
         decoded = decode_fn(scaled)
+        if int(decoded.shape[1]) != len(lookup_np):
+            raise ValueError(
+                f"mask decode logits must have {len(lookup_np)} channels; "
+                f"got {int(decoded.shape[1])}"
+            )
         indices = mx.argmax(decoded.astype(mx.float32), axis=1, keepdims=True)
         labels = lookup_mx[indices]
         mx.eval(labels)
         return labels
     adjusted = tuple(min(window, size) for window, size in zip(roi_size, spatial, strict=True))
-    holder: list[NDArray[np.int32]] = []
-
-    def make_labels(
-        n: int, c: int, out_dims: tuple[int, ...]
-    ) -> tuple[SlabSink | None, Callable[[int, int, Array], None] | None, NDArray[np.int32]]:
-        if c != len(lookup_np):
-            raise ValueError(f"mask decode logits must have {len(lookup_np)} channels; got {c}")
-        arr = np.empty((n, 1, *out_dims), dtype=np.int32)
-        holder.append(arr)
-        return None, _decoded_label_mlx_sink(arr, lookup_mx, c, mx), arr
-
-    _run_sliding_window_accumulate(
+    host_labels = _run_sliding_window_labels(
         scaled,
         decode_fn,
+        lookup_np=lookup_np,
         mx=mx,
         roi=adjusted,
         overlap=overlap,
         sigma_scale=sigma_scale,
         mode=mode,
         z_scale=Z_SCALE,
-        make_output=make_labels,
+        channel_chunk_size=channel_chunk_size,
     )
-    labels = mx.array(holder[0], dtype=mx.int32)
+    labels = mx.array(host_labels, dtype=mx.int32)
     mx.eval(labels)
     return labels
 

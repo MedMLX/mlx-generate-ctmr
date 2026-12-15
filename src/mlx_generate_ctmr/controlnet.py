@@ -13,7 +13,7 @@ from collections.abc import Mapping
 
 from medmlx_core.layout import require_ncdhw
 
-from mlx_generate_ctmr import source_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32, source_fp32
 from mlx_generate_ctmr.embed import (
     add_class_to_time,
     embed_class,
@@ -118,6 +118,7 @@ def controlnet_residuals_ncdhw(
         )
         emb = add_class_to_time(emb, class_emb)
 
+    cond_arithmetic: UnetArithmetic = fast_fp32 if arithmetic is fast_fp16 else arithmetic
     hidden = arithmetic.conv3d_ncdhw(
         x,
         required_weight(weights, "conv_in.conv.weight"),
@@ -125,11 +126,15 @@ def controlnet_residuals_ncdhw(
         padding=1,
         mx=mx,
     )
-    hidden = hidden + (
-        _cond_embed(cond, weights, cond_channels, mx, arithmetic)
+    cond_emb = (
+        _cond_embed(cond, weights, cond_channels, mx, cond_arithmetic)
         if conditioning_embedding is None
         else conditioning_embedding
     )
+    if arithmetic is fast_fp16:
+        hidden = (hidden.astype(mx.float32) + cond_emb).astype(mx.float16)
+    else:
+        hidden = hidden + cond_emb
     hidden, skips = apply_down_blocks(
         hidden,
         emb,
@@ -193,7 +198,9 @@ def encode_controlnet_condition_ncdhw(
     scale = 2 ** (len(channels) - 1)
     if any(int(size) % scale for size in cond.shape[2:]):
         raise ValueError(f"controlnet cond spatial sizes must be multiples of {scale}")
-    return _cond_embed(cond, weights, channels, mx, unet_arithmetic())
+    arithmetic = unet_arithmetic()
+    cond_arithmetic: UnetArithmetic = fast_fp32 if arithmetic is fast_fp16 else arithmetic
+    return _cond_embed(cond, weights, channels, mx, cond_arithmetic)
 
 
 def _cond_embed(

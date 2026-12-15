@@ -12,14 +12,13 @@ import pytest
 from _contracts import WeightContract
 from _native_fixture import write_native
 from fixture_parameters import load_fixture
-from medmlx_core import maisi
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume, write_volume
 from real_mask import real_liver_mask
 from scipy.ndimage import binary_fill_holes
 
-from mlx_generate_ctmr import from_mask, maisi_mlx_weights, medmlx
+from mlx_generate_ctmr import from_mask, maisi, maisi_mlx_weights, medmlx
 from mlx_generate_ctmr._arrays import FloatArray, HostArray
 from mlx_generate_ctmr._records import Catalog, TensorSpec
 
@@ -390,3 +389,68 @@ def test_run_archive_paired_uses_from_mask_options_and_consistent_outputs(
     details = cast(dict[str, object], result["details"])
     assert "conditioning_mask" in cast(dict[str, object], details["output_kind_by_role"])
     assert "started_at" in details and "elapsed_s" in details
+
+
+def test_from_mask_fast_fp16_and_bounded_stage_cache_limit(
+    tiny_ct: Path, tmp_path: Path, metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runner exposes fast-fp16 end-to-end and respects MEDMLX_MLX_CACHE_LIMIT_MB."""
+    from medmlx_core.runtime import CACHE_LIMIT_VARIABLE
+
+    label = np.zeros((16, 16, 16), dtype=np.int16)
+    label[2:14, 2:14, 2:14] = 200
+    label[9:13, 4:8, 4:8] = 1
+    affine = np.diag((1.5, 1.5, 1.5, 1.0))
+    mask = tmp_path / "mask.nii.gz"
+    write_volume(mask, label, affine, dtype=np.int16)
+
+    fp32_run = medmlx.run(
+        model="mlx-generate-ctmr-ct",
+        ct_intensity_qc=False,
+        output_dir=tmp_path / "fp32",
+        weights_path=tiny_ct,
+        label_map_path=mask,
+        seed=3,
+        precision="fast-fp32",
+    )
+    fp16_run = medmlx.run(
+        model="mlx-generate-ctmr-ct",
+        ct_intensity_qc=False,
+        output_dir=tmp_path / "fp16",
+        weights_path=tiny_ct,
+        label_map_path=mask,
+        seed=3,
+        precision="fast-fp16",
+    )
+    assert fp16_run["details"]["precision"] == "fast-fp16"
+    assert fp16_run["details"]["runtime_optimizations"] == {
+        "dtype": "float16",
+        "flash_attention": True,
+        "cfg_execution": "disabled",
+    }
+    ct32 = cast(FloatArray, read_volume(fp32_run["outputs"]["image"], role="ct32", dtype=None).data)
+    ct16 = cast(FloatArray, read_volume(fp16_run["outputs"]["image"], role="ct16", dtype=None).data)
+    assert ct16.shape == ct32.shape and ct16.dtype == np.float32
+    assert np.isfinite(ct16).all() and ct16.min() >= -1000.0 and ct16.max() <= 1000.0
+    np.testing.assert_allclose(ct16, ct32, rtol=0.0, atol=25.0)
+
+    # Verify bounded_stage_cache_limit caps unset runs and honors explicit env overrides.
+    monkeypatch.delenv(CACHE_LIMIT_VARIABLE, raising=False)
+    previous = metal.set_cache_limit(1024 << 20)
+    try:
+        with medmlx.bounded_stage_cache_limit(metal, default_bytes=256 << 20):
+            active = metal.set_cache_limit(256 << 20)
+            assert active == 256 << 20
+
+        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "128")
+        with medmlx.bounded_stage_cache_limit(metal, default_bytes=512 << 20):
+            active = metal.set_cache_limit(128 << 20)
+            assert active == 128 << 20
+
+        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "unlimited")
+        metal.set_cache_limit(1024 << 20)
+        with medmlx.bounded_stage_cache_limit(metal, default_bytes=256 << 20):
+            active = metal.set_cache_limit(1024 << 20)
+            assert active == 1024 << 20
+    finally:
+        metal.set_cache_limit(previous)

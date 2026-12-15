@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from medmlx_core import ops
 from medmlx_core.layout import require_ncdhw
 
-from mlx_generate_ctmr import fast_fp32
+from mlx_generate_ctmr import fast_fp16, fast_fp32
 from mlx_generate_ctmr.attention import project_mask_context, spatial_transformer_ncdhw
 from mlx_generate_ctmr.embed import sinusoidal_timestep_embedding
 from mlx_generate_ctmr.precision import active_precision
@@ -252,12 +252,17 @@ def denoise_mask_unet_ncdhw(
 
 
 def _arithmetic() -> ResidualArithmetic:
-    """Return ``fast_fp32`` by default, or the generic ``medmlx_core.ops`` under ``source-fp32``.
+    """Return ``fast_fp32``/``fast_fp16`` under fast precisions, or ``medmlx_core.ops`` otherwise.
 
     ``source-fp32`` keeps this network on the generic ops it was ported with;
     unlike the image UNet it has no CUDA-ordered arithmetic.
     """
-    return fast_fp32 if active_precision() == "fast-fp32" else ops
+    mode = active_precision()
+    if mode == "fast-fp16":
+        return fast_fp16
+    if mode == "fast-fp32":
+        return fast_fp32
+    return ops
 
 
 def _channels(constructor: MaskUnetConstructor) -> tuple[int, ...]:

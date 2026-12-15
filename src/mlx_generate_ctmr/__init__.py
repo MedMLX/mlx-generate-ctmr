@@ -7,10 +7,9 @@ an argument, and the runners import it through ``medmlx_core.runtime.import_mlx`
 
 __version__ = "0.8.3"
 
-from medmlx_core.maisi import NvGenerateAnatomySize
-
 from mlx_generate_ctmr.attention import spatial_attention_ncdhw
 from mlx_generate_ctmr.attention_budget import attention_memory_budget
+from mlx_generate_ctmr.maisi import NvGenerateAnatomySize
 from mlx_generate_ctmr.medmlx import run
 from mlx_generate_ctmr.precision import precision_mode
 from mlx_generate_ctmr.residual import residual_block_ncdhw

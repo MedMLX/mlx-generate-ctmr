@@ -15,10 +15,11 @@ research data, not for clinical use.
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from os import PathLike
@@ -43,16 +44,14 @@ from medmlx_core.errors import (
 )
 from medmlx_core.files import publish
 from medmlx_core.geometry import same_grid
-from medmlx_core.maisi import (
-    MAISI_LABELS,
-    NV_GENERATE_CT_SIZE_CONTROL_PATHOLOGIES,
-    NvGenerateAnatomySize,
-    maisi_label,
-    normalize_maisi_anatomy_name,
-    validate_maisi_geometry,
-)
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
-from medmlx_core.runtime import import_mlx, mlx_default_device_name, probe_mlx_runtime
+from medmlx_core.runtime import (
+    CACHE_LIMIT_VARIABLE,
+    apply_default_cache_limit,
+    import_mlx,
+    mlx_default_device_name,
+    probe_mlx_runtime,
+)
 from medmlx_core.transforms import orient, orientation_transform
 from medmlx_core.volumes import read_volume, write_volume
 
@@ -73,6 +72,14 @@ from mlx_generate_ctmr.from_mask import (
     decode_ct_latent_ncdhw,
     require_supported_production_shape,
     sample_ct_latent_ncdhw,
+)
+from mlx_generate_ctmr.maisi import (
+    MAISI_LABELS,
+    NV_GENERATE_CT_SIZE_CONTROL_PATHOLOGIES,
+    NvGenerateAnatomySize,
+    maisi_label,
+    normalize_maisi_anatomy_name,
+    validate_maisi_geometry,
 )
 from mlx_generate_ctmr.maisi_mlx_common import (
     PINNED_MONAI_REVISION,
@@ -310,15 +317,17 @@ def run(
     ``precision="fast-fp32"`` the image networks' self-attention computes scores block
     by block and needs no budget; mask-generation attention still uses it.
 
-    ``precision`` selects the image UNet/ControlNet/VAE-decoder arithmetic (see
-    ``mlx_generate_ctmr.precision``). ``"fast-fp32"`` (default) uses native FP32
-    operations, with M5 neural-accelerator kernels where hardware and macOS support
-    them and ordinary MLX GPU operations otherwise. It accumulates in a different
-    reduction order and decodes without ``autoencoder_tp_num_splits`` splits, which
-    only bound memory; the paired-mask UNet and mask VAE use the same kernels.
-    ``"source-fp32"`` keeps the CUDA operation order the seeded references and the
-    retained pretrained MR-Brain comparison used, and the mask UNet's generic
-    MLX ops.
+    ``precision`` selects the image UNet/ControlNet/VAE-decoder and paired-mask
+    UNet/VAE arithmetic (see ``mlx_generate_ctmr.precision``). ``"fast-fp32"``
+    (default) uses native FP32 operations, with M5 split-FP16 neural-accelerator
+    kernels where hardware and macOS support them and ordinary MLX GPU
+    operations otherwise. It accumulates in a different reduction order and
+    decodes without ``autoencoder_tp_num_splits`` splits, which only bound
+    memory. ``"fast-fp16"`` uses 1-MMA FP16 NAX convolutions and FP16 NAX flash
+    attention while keeping GroupNorm statistics, time/conditioning embeddings,
+    scheduler arithmetic, and final UNet/VAE outputs in FP32. ``"source-fp32"``
+    keeps the CUDA operation order the seeded references and the retained
+    pretrained MR-Brain comparison used, and the mask UNet's generic MLX ops.
 
     Args:
         output_dir: Directory for generated NIfTI files and associated records.
@@ -376,7 +385,7 @@ def run(
         ct_qc_max_attempts: Maximum positive number of CT generation attempts, default 2.
         attention_scratch_bytes: Optional positive byte budget for attention score
             matrices, with exclusions described above.
-        precision: ``"fast-fp32"`` (default) or ``"source-fp32"``, described above.
+        precision: ``"fast-fp32"`` (default), ``"fast-fp16"``, or ``"source-fp32"``.
 
     Returns ``{"outputs": {role: absolute posix path}, "artifacts": {role: ...},
     "details": {...}}``. The details record seeds, shapes, dtypes, timings, peak
@@ -619,6 +628,35 @@ def run(
     return generate_with_ct_qc(
         attempt, output=output, seed=seed, statistics=statistics, max_attempts=ct_qc_max_attempts
     )
+
+
+_STAGE_CACHE_LIMIT = 512 << 20
+
+
+@contextmanager
+def bounded_stage_cache_limit(
+    mx: MlxRuntime, *, default_bytes: int = _STAGE_CACHE_LIMIT
+) -> Generator[None]:
+    """Honor ``MEDMLX_MLX_CACHE_LIMIT_MB`` via ``apply_default_cache_limit``; cap unset runs.
+
+    When ``MEDMLX_MLX_CACHE_LIMIT_MB`` is explicitly configured (an integer MiB
+    value or ``unlimited``/``off``/``none``), ``apply_default_cache_limit``
+    governs the MLX allocator cache limit. Otherwise enforce at most
+    ``default_bytes`` across multi-stage generation so freed buffers from
+    earlier networks are returned before loading the VAE, restoring the prior
+    limit on exit.
+    """
+    applied = apply_default_cache_limit(mx)
+    override = os.environ.get(CACHE_LIMIT_VARIABLE)
+    if override is not None and override.strip():
+        yield
+        return
+    target = default_bytes if applied is None else min(applied, default_bytes)
+    previous = mx.set_cache_limit(target)
+    try:
+        yield
+    finally:
+        mx.set_cache_limit(previous)
 
 
 def _release_mlx_cache() -> None:
@@ -993,29 +1031,28 @@ def _run_from_mask(
         mx = import_mlx()
         host = probe_mlx_runtime()
         default_device = mlx_default_device_name(mx)
-        previous_cache_limit = mx.set_cache_limit(512 << 20)
-        mx.reset_peak_memory()
         from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
 
         vae_weights: dict[str, Array] = {}
-        try:
-            sampled, diffusion_load_s = _sample_owned_ct_latent(
-                weights_dir, mx, label, spacing_mm, affine=affine, seed=seed, options=options,
-            )
-            mx.clear_cache()
-            scale_factor = sampled.scale_factor
-            load_started = time.perf_counter()
-            vae_weights, _ = _load_ct_network(weights_dir, mx, "vae")
-            mx.eval(*vae_weights.values())
-            vae_load_s = time.perf_counter() - load_started
-            load_s = diffusion_load_s + vae_load_s
-            result = decode_ct_latent_ncdhw(
-                sampled, vae_weights=vae_weights, vae_constructor=vae_ctor,
-                mx=mx, roi=roi, overlap=overlap,
-            )
-        finally:
-            drop_packed_weights(vae_weights.values())
-            mx.set_cache_limit(previous_cache_limit)
+        with bounded_stage_cache_limit(mx):
+            mx.reset_peak_memory()
+            try:
+                sampled, diffusion_load_s = _sample_owned_ct_latent(
+                    weights_dir, mx, label, spacing_mm, affine=affine, seed=seed, options=options,
+                )
+                mx.clear_cache()
+                scale_factor = sampled.scale_factor
+                load_started = time.perf_counter()
+                vae_weights, _ = _load_ct_network(weights_dir, mx, "vae")
+                mx.eval(*vae_weights.values())
+                vae_load_s = time.perf_counter() - load_started
+                load_s = diffusion_load_s + vae_load_s
+                result = decode_ct_latent_ncdhw(
+                    sampled, vae_weights=vae_weights, vae_constructor=vae_ctor,
+                    mx=mx, roi=roi, overlap=overlap,
+                )
+            finally:
+                drop_packed_weights(vae_weights.values())
         export_started = time.perf_counter()
         hu_host = np.asarray(result.hu, dtype=np.float32)
         export_labels = label
@@ -1112,11 +1149,11 @@ def _run_from_mask(
             "mlx_default_device": default_device,
             "mlx_host": cast(JsonObject, host.to_payload()),
             "runtime_optimizations": {
-                "dtype": "float32",
+                "dtype": "float16" if active_precision() == "fast-fp16" else "float32",
                 # Fast arithmetic runs every UNet and ControlNet self-attention through the
-                # flash kernel, which the supported grids always fit (FP32, 32-wide heads,
+                # flash kernel, which the supported grids always fit (32-wide heads,
                 # token counts divisible by 32). Source arithmetic does not use it.
-                "flash_attention": active_precision() == "fast-fp32",
+                "flash_attention": active_precision() != "source-fp32",
                 "cfg_execution": "disabled",
             },
             "implementation": "NVIDIA-Medtech/NV-Generate-CTMR",
@@ -1251,27 +1288,26 @@ def _run_paired_mask_stage(
         label_id_map = load_mask_label_id_map(label_dict_path)
         from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
 
-        previous_cache_limit = mx.set_cache_limit(512 << 20)
-        mx.reset_peak_memory()
         vae_weights: dict[str, Array] = {}
-        try:
-            latent, scale_factor = _sample_owned_mask_latent(
-                mask_weights_dir, mx, controls.anatomy_size, options=options, seed=seed,
-            )
-            mx.clear_cache()
-            vae_weights, _ = _load_mask_network(mask_weights_dir, "vae", mx)
-            mx.eval(*vae_weights.values())
-            labels = sliding_window_decode_mask_labels_ncdhw(
-                latent, vae_weights, label_id_map=label_id_map, scale_factor=scale_factor,
-                constructor=PRODUCTION_MASK_VAE_CONSTRUCTOR, mx=mx,
-                roi=options.sliding_window_size or DEFAULT_ROI_SIZE,
-                overlap=(DEFAULT_OVERLAP if options.sliding_window_overlap is None
-                         else options.sliding_window_overlap),
-            )
-            del latent
-        finally:
-            drop_packed_weights(vae_weights.values())
-            mx.set_cache_limit(previous_cache_limit)
+        with bounded_stage_cache_limit(mx):
+            mx.reset_peak_memory()
+            try:
+                latent, scale_factor = _sample_owned_mask_latent(
+                    mask_weights_dir, mx, controls.anatomy_size, options=options, seed=seed,
+                )
+                mx.clear_cache()
+                vae_weights, _ = _load_mask_network(mask_weights_dir, "vae", mx)
+                mx.eval(*vae_weights.values())
+                labels = sliding_window_decode_mask_labels_ncdhw(
+                    latent, vae_weights, label_id_map=label_id_map, scale_factor=scale_factor,
+                    constructor=PRODUCTION_MASK_VAE_CONSTRUCTOR, mx=mx,
+                    roi=options.sliding_window_size or DEFAULT_ROI_SIZE,
+                    overlap=(DEFAULT_OVERLAP if options.sliding_window_overlap is None
+                             else options.sliding_window_overlap),
+                )
+                del latent
+            finally:
+                drop_packed_weights(vae_weights.values())
         raw_labels = np.asarray(labels[0, 0], dtype=np.int16)
         processed_labels = postprocess_mask(
             raw_labels, target_tumor_label=controls.target_tumor_label
@@ -1804,8 +1840,9 @@ def _sample_owned_mask_latent(
         )
     mx.eval(*unet.values())
     try:
-        if active_precision() == "fast-fp32":
-            prepare_unet_weights(unet, mx)
+        mode = active_precision()
+        if mode != "source-fp32":
+            prepare_unet_weights(unet, mx, half=mode == "fast-fp16")
         latent = sample_mask_latent_ncdhw(
             anatomy_size=anatomy_size, unet_weights=unet, constructor=_MASK_UNET_CONSTRUCTOR,
             mx=mx, num_inference_steps=options.mask_generation_num_inference_steps or 1000,

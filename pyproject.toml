@@ -40,9 +40,9 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.7,<0.4",
-  # Pin the MLX release used for Apple Silicon inference and reviewer validation.
-  "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
+  "medmlx-core[nifti]>=0.3.8,<0.4",
+  # Compatible MLX 0.32 release range for Apple Silicon inference and reviewer validation.
+  "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
   "safetensors>=0.8,<1",

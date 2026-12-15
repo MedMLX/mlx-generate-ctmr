@@ -137,7 +137,12 @@ def denoise_unet_ncdhw(
     )
     if mid_block_additional_residual is not None:
         require_ncdhw(mid_block_additional_residual, name="unet mid residual")
-        hidden = hidden + mid_block_additional_residual
+        residual = (
+            mid_block_additional_residual
+            if mid_block_additional_residual.dtype == hidden.dtype
+            else mid_block_additional_residual.astype(hidden.dtype)
+        )
+        hidden = hidden + residual
     hidden = run_up_blocks(
         hidden,
         emb,
