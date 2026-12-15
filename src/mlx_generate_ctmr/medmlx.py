@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from mlx_generate_ctmr.image_runner import ImageRequest
 
 import numpy as np
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -149,7 +150,7 @@ _MASK_DATABASE_LABEL = "MAISI candidate-mask database"
 _LABEL_DICT_LABEL = "MAISI mask label remap (configs/label_dict_124_to_132.json)"
 _SIZE_DATABASE_LABEL = "anatomy-size database (datasets/all_anatomy_size_conditions.json)"
 
-CT_MODEL: Final[dict[str, object]] = {
+CT_MODEL: Final[ModelDeclaration] = {
     "id": "mlx-generate-ctmr-ct",
     "label": "NV-Generate CT",
     "task": "generation",
@@ -169,7 +170,7 @@ CT_MODEL: Final[dict[str, object]] = {
         "anatomy_size": {"pancreas": 0.3},
     },
 }
-MR_MODEL: Final[dict[str, object]] = {
+MR_MODEL: Final[ModelDeclaration] = {
     "id": "mlx-generate-ctmr-mr",
     "label": "NV-Generate MR",
     "task": "generation",
@@ -185,7 +186,7 @@ MR_MODEL: Final[dict[str, object]] = {
         "output_dir": "synthetic_mr",
     },
 }
-MR_BRAIN_MODEL: Final[dict[str, object]] = {
+MR_BRAIN_MODEL: Final[ModelDeclaration] = {
     "id": "mlx-generate-ctmr-mr-brain",
     "label": "NV-Generate MR-Brain",
     "task": "generation",
