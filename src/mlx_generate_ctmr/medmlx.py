@@ -967,7 +967,7 @@ def _run_from_mask(
                 "recipe": "axial_body_envelope_holes",
                 "filled_voxels": int(np.count_nonzero(original_background & (label != 0))),
             }
-        mx = cast("MlxRuntime", import_mlx())
+        mx = import_mlx()
         host = probe_mlx_runtime()
         default_device = mlx_default_device_name(mx)
         previous_cache_limit = mx.set_cache_limit(512 << 20)
@@ -1226,7 +1226,7 @@ def _run_paired_mask_stage(
         resolved_anatomy_size = dict(
             zip(MASK_ANATOMY_SIZE_SLOTS, controls.anatomy_size.tolist(), strict=True)
         )
-        mx = cast("MlxRuntime", import_mlx())
+        mx = import_mlx()
         label_id_map = load_mask_label_id_map(label_dict_path)
         previous_cache_limit = mx.set_cache_limit(512 << 20)
         mx.reset_peak_memory()

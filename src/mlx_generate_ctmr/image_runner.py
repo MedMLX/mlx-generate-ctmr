@@ -331,7 +331,7 @@ def _execute_image(
     if sampling, validation or saving fails.
     """
     started = time.perf_counter()
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     previous_cache_limit = mx.set_cache_limit(_STAGE_CACHE_LIMIT)
     mx.reset_peak_memory()
     try:
