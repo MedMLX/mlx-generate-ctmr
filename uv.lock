@@ -237,7 +237,7 @@ wheels = [
 
 [[package]]
 name = "mlx-generate-ctmr"
-version = "0.8.2"
+version = "0.8.3"
 source = { editable = "." }
 dependencies = [
     { name = "medmlx-core", extra = ["nifti"] },
