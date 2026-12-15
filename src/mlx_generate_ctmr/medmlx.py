@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mlx_generate_ctmr._types import Array, VaeConstructor
 
 import numpy as np
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -146,7 +147,7 @@ _MASK_DATABASE_LABEL = "MAISI candidate-mask database"
 _LABEL_DICT_LABEL = "MAISI mask label remap (configs/label_dict_124_to_132.json)"
 _SIZE_DATABASE_LABEL = "anatomy-size database (datasets/all_anatomy_size_conditions.json)"
 
-CT_MODEL: Final[dict[str, object]] = {
+CT_MODEL: Final[ModelDeclaration] = {
     "id": "mlx-generate-ctmr-ct",
     "label": "NV-Generate CT",
     "task": "generation",
@@ -160,7 +161,7 @@ CT_MODEL: Final[dict[str, object]] = {
     # README: fast-fp32 CT from-mask at 256³; convert the recorded GiB to decimal GB.
     "peak_memory_gb": 10.8 * 1024**3 / 1e9,
 }
-MR_MODEL: Final[dict[str, str | float]] = {
+MR_MODEL: Final[ModelDeclaration] = {
     "id": "mlx-generate-ctmr-mr",
     "label": "NV-Generate MR",
     "task": "generation",
@@ -173,7 +174,7 @@ MR_MODEL: Final[dict[str, str | float]] = {
     # README: default MR at 128x256x256; GiB to decimal GB.
     "peak_memory_gb": 8.1 * 1024**3 / 1e9,
 }
-MR_BRAIN_MODEL: Final[dict[str, str | float]] = {
+MR_BRAIN_MODEL: Final[ModelDeclaration] = {
     "id": "mlx-generate-ctmr-mr-brain",
     "label": "NV-Generate MR-Brain",
     "task": "generation",

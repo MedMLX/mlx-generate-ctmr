@@ -78,7 +78,7 @@ from mlx_generate_ctmr import run
 
 weights_root = Path(snapshot_download(
     "MedMLX/mlx-generate-ctmr",
-    revision="080ba618be71f268927962bd911384942072fcb0",
+    revision="08f664c9b31245001cd0536e0ba91447ae77428d",
     allow_patterns=["mr-brain/model.safetensors", "mr-brain/conversion.json"],
     local_dir="ctmr-weights",
 ))
@@ -93,7 +93,7 @@ result = run(
 print(result["outputs"])
 ```
 
-The [model repository](https://huggingface.co/MedMLX/mlx-generate-ctmr/tree/080ba618be71f268927962bd911384942072fcb0) has one folder per use:
+The [model repository](https://huggingface.co/MedMLX/mlx-generate-ctmr/tree/08f664c9b31245001cd0536e0ba91447ae77428d) has one folder per use:
 
 | Folder | Pass as |
 | --- | --- |
