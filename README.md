@@ -26,9 +26,9 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-generate-ctmr-ct` | 1.9 GB | 18.0 GB | 256³ paired CT and labels, 8.1 GB for CT from a mask on an M5 Max |
-| `mlx-generate-ctmr-mr-brain` | 806 MB | 8.7 GB | 256×256×128 MR-Brain, guided batch 2 |
-| `mlx-generate-ctmr-mr` | 806 MB | 8.7 GB | 128×256×256 general MR |
+| `mlx-generate-ctmr-ct` | 1.9 GB | 8.6 GB | 256³ paired CT and labels, 8.1 GB for CT from a mask on an M5 Max |
+| `mlx-generate-ctmr-mr-brain` | 806 MB | 7.0 GB | 256×256×128 MR-Brain, guided batch 2 |
+| `mlx-generate-ctmr-mr` | 806 MB | 7.5 GB | 128×256×256 general MR |
 
 The [technical notes](https://github.com/MedMLX/mlx-generate-ctmr/blob/main/docs/technical.md)
 give the precision and settings of these measurements.

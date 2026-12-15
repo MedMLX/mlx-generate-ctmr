@@ -23,6 +23,7 @@ from medmlx_core.volumes import write_volume
 
 from mlx_generate_ctmr._records import RunResult
 from mlx_generate_ctmr.configurations import ModelConfiguration, get_configuration
+from mlx_generate_ctmr.decode import fits_one_window
 from mlx_generate_ctmr.image import (
     IMAGE_OVERLAP,
     IMAGE_ROI,
@@ -215,7 +216,7 @@ def check_image_request(
     latent = tuple(axis // 4 for axis in size)
     window = (
         latent
-        if all(axis <= bound for axis, bound in zip(latent, roi, strict=True))
+        if fits_one_window(latent, roi)
         else tuple(min(axis, bound) for axis, bound in zip(latent, roi, strict=True))
     )
     split_length = window[int(constructor["dim_split"])]

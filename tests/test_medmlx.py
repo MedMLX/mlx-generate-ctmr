@@ -12,13 +12,14 @@ import pytest
 from _contracts import WeightContract
 from _native_fixture import write_native
 from fixture_parameters import load_fixture
+from medmlx_core import maisi
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume, write_volume
 from real_mask import real_liver_mask
 from scipy.ndimage import binary_fill_holes
 
-from mlx_generate_ctmr import from_mask, maisi, maisi_mlx_weights, medmlx
+from mlx_generate_ctmr import from_mask, maisi_mlx_weights, medmlx
 from mlx_generate_ctmr._arrays import FloatArray, HostArray
 from mlx_generate_ctmr._records import Catalog, TensorSpec
 
@@ -249,11 +250,8 @@ def test_ct_label_pair_uses_absolute_millimeter_tolerance(tmp_path: Path) -> Non
         medmlx.validate_output_pair(image, mask)
 
 
-def test_narrow_y_fov_rejected_and_single_axis_exceeding_roi_tiles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Paired CT checks Y FOV >= 256 mm and decode tiles when any single axis exceeds roi."""
-    from mlx_generate_ctmr import decode
+def test_narrow_y_fov_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Paired CT checks Y FOV >= 256 mm."""
 
     def _noop_geom(_shape: object, _spacing: object) -> None:
         return None
@@ -269,27 +267,6 @@ def test_narrow_y_fov_rejected_and_single_axis_exceeding_roi_tiles(
             mask_database_path=tmp_path / "db.json",
             mask_directory=tmp_path,
         )
-
-    called = False
-
-    def spy_sliding(*_args: object, **_kwargs: object) -> object:
-        nonlocal called
-        called = True
-        return np.zeros((1, 1, 8, 8, 20), dtype=np.float32)
-
-    monkeypatch.setattr(decode, "sliding_window_ncdhw", spy_sliding)
-    from medmlx_core.runtime import import_mlx
-
-    mx = import_mlx()
-    # Product (2*2*5=20) <= roi product (4*4*4=64), yet Z=5 exceeds roi[2]=4.
-    decode.sliding_window_decode_ncdhw(
-        mx.zeros((1, 4, 2, 2, 5), dtype=mx.float32),
-        {},
-        constructor=medmlx.PRODUCTION_VAE_CONSTRUCTOR,
-        mx=mx,
-        roi=(4, 4, 4),
-    )
-    assert called
 
 
 def test_run_archive_paired_uses_from_mask_options_and_consistent_outputs(
@@ -434,7 +411,8 @@ def test_from_mask_fast_fp16_and_bounded_stage_cache_limit(
     assert np.isfinite(ct16).all() and ct16.min() >= -1000.0 and ct16.max() <= 1000.0
     np.testing.assert_allclose(ct16, ct32, rtol=0.0, atol=25.0)
 
-    # Verify bounded_stage_cache_limit caps unset runs and honors explicit env overrides.
+    # bounded_stage_cache_limit caps unset runs and leaves the limit that
+    # import_mlx applied from an explicit MEDMLX_MLX_CACHE_LIMIT_MB in place.
     monkeypatch.delenv(CACHE_LIMIT_VARIABLE, raising=False)
     previous = metal.set_cache_limit(1024 << 20)
     try:
@@ -442,15 +420,11 @@ def test_from_mask_fast_fp16_and_bounded_stage_cache_limit(
             active = metal.set_cache_limit(256 << 20)
             assert active == 256 << 20
 
-        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "128")
-        with medmlx.bounded_stage_cache_limit(metal, default_bytes=512 << 20):
-            active = metal.set_cache_limit(128 << 20)
-            assert active == 128 << 20
-
-        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "unlimited")
-        metal.set_cache_limit(1024 << 20)
-        with medmlx.bounded_stage_cache_limit(metal, default_bytes=256 << 20):
-            active = metal.set_cache_limit(1024 << 20)
-            assert active == 1024 << 20
+        for setting in ("128", "unlimited"):
+            monkeypatch.setenv(CACHE_LIMIT_VARIABLE, setting)
+            metal.set_cache_limit(1024 << 20)
+            with medmlx.bounded_stage_cache_limit(metal, default_bytes=256 << 20):
+                active = metal.set_cache_limit(1024 << 20)
+                assert active == 1024 << 20
     finally:
         metal.set_cache_limit(previous)

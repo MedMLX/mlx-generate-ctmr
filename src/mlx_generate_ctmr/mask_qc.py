@@ -29,17 +29,17 @@ from typing import cast
 import numpy as np
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import publish
-from medmlx_core.postprocess import binary_mask_slices
-from scipy import ndimage as _NDIMAGE
-
-from mlx_generate_ctmr._arrays import HostArray
-from mlx_generate_ctmr._records import QcCheckPayload, QcReceiptPayload
-from mlx_generate_ctmr.maisi import (
+from medmlx_core.maisi import (
     MaisiLabel,
     list_maisi_labels,
     maisi_label,
     validate_maisi_geometry,
 )
+from medmlx_core.postprocess import binary_mask_slices
+from scipy import ndimage as _NDIMAGE
+
+from mlx_generate_ctmr._arrays import HostArray
+from mlx_generate_ctmr._records import QcCheckPayload, QcReceiptPayload
 
 BODY_LABEL = 200
 _VALID_LABELS = frozenset(label.value for label in list_maisi_labels(include_internal=True))

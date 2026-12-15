@@ -44,10 +44,17 @@ from medmlx_core.errors import (
 )
 from medmlx_core.files import publish
 from medmlx_core.geometry import same_grid
+from medmlx_core.maisi import (
+    MAISI_LABELS,
+    NV_GENERATE_CT_SIZE_CONTROL_PATHOLOGIES,
+    NvGenerateAnatomySize,
+    maisi_label,
+    normalize_maisi_anatomy_name,
+    validate_maisi_geometry,
+)
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.runtime import (
     CACHE_LIMIT_VARIABLE,
-    apply_default_cache_limit,
     import_mlx,
     mlx_default_device_name,
     probe_mlx_runtime,
@@ -72,14 +79,6 @@ from mlx_generate_ctmr.from_mask import (
     decode_ct_latent_ncdhw,
     require_supported_production_shape,
     sample_ct_latent_ncdhw,
-)
-from mlx_generate_ctmr.maisi import (
-    MAISI_LABELS,
-    NV_GENERATE_CT_SIZE_CONTROL_PATHOLOGIES,
-    NvGenerateAnatomySize,
-    maisi_label,
-    normalize_maisi_anatomy_name,
-    validate_maisi_geometry,
 )
 from mlx_generate_ctmr.maisi_mlx_common import (
     PINNED_MONAI_REVISION,
@@ -168,9 +167,9 @@ CT_MODEL: Final[ModelDeclaration] = {
     ),
     # The names output_label_table writes for the label maps.
     "labels": {str(item.value): item.name for item in MAISI_LABELS if item.value != 0},
-    # README: fast-fp32 paired run at 256³ (learned-mask decoding is the highest stage;
+    # README: fast-fp32 paired run at 256³ (mask generation is the highest stage;
     # CT from a mask peaks at 8.1 GB), in decimal GB.
-    "peak_memory_gb": 18.0,
+    "peak_memory_gb": 8.58,
     "example_arguments": {
         "output_dir": "synthetic_ct",
         "anatomy": ["pancreas"],
@@ -187,8 +186,8 @@ MR_MODEL: Final[ModelDeclaration] = {
         "The default grid is a T1 brain field of view and generates head MRI; it accepts "
         "T1 and unspecified contrast. Use MR-Brain for brain T2, FLAIR, MRA or SWI."
     ),
-    # README: default MR at 128x256x256; GiB to decimal GB.
-    "peak_memory_gb": 8.1 * 1024**3 / 1e9,
+    # README: default MR at 128x256x256, in decimal GB.
+    "peak_memory_gb": 7.46,
     "example_arguments": {
         "output_dir": "synthetic_mr",
     },
@@ -202,8 +201,8 @@ MR_BRAIN_MODEL: Final[ModelDeclaration] = {
         "Synthetic image-only brain MRI (T1, T2, FLAIR, MRA or SWI, optionally "
         "skull-stripped), without a label map."
     ),
-    # README: fast-fp32 guided MR-Brain at 256x256x128; GiB to decimal GB.
-    "peak_memory_gb": 8.1 * 1024**3 / 1e9,
+    # README: fast-fp32 guided MR-Brain at 256x256x128, in decimal GB.
+    "peak_memory_gb": 7.02,
     "example_arguments": {
         "output_dir": "synthetic_mr_brain",
         "modality": "mri_t2",
@@ -637,22 +636,19 @@ _STAGE_CACHE_LIMIT = 512 << 20
 def bounded_stage_cache_limit(
     mx: MlxRuntime, *, default_bytes: int = _STAGE_CACHE_LIMIT
 ) -> Generator[None]:
-    """Honor ``MEDMLX_MLX_CACHE_LIMIT_MB`` via ``apply_default_cache_limit``; cap unset runs.
+    """Cap MLX's free-buffer cache at ``default_bytes`` for one generation stage.
 
-    When ``MEDMLX_MLX_CACHE_LIMIT_MB`` is explicitly configured (an integer MiB
-    value or ``unlimited``/``off``/``none``), ``apply_default_cache_limit``
-    governs the MLX allocator cache limit. Otherwise enforce at most
-    ``default_bytes`` across multi-stage generation so freed buffers from
-    earlier networks are returned before loading the VAE, restoring the prior
-    limit on exit.
+    Freed buffers from earlier networks are then returned before the VAE loads.
+    The cap sits at or below the RAM-adaptive default that ``import_mlx`` has
+    already applied. An explicit ``MEDMLX_MLX_CACHE_LIMIT_MB``, which
+    ``import_mlx`` also applies, is left in place. The prior limit is restored on
+    exit.
     """
-    applied = apply_default_cache_limit(mx)
     override = os.environ.get(CACHE_LIMIT_VARIABLE)
     if override is not None and override.strip():
         yield
         return
-    target = default_bytes if applied is None else min(applied, default_bytes)
-    previous = mx.set_cache_limit(target)
+    previous = mx.set_cache_limit(default_bytes)
     try:
         yield
     finally:

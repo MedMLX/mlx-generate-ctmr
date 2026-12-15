@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core.layout import require_ncdhw
+from medmlx_core.maisi import MAISI_LABELS
 
 from mlx_generate_ctmr.decode import (
     DEFAULT_LABEL_CHANNEL_CHUNK,
@@ -24,7 +25,6 @@ from mlx_generate_ctmr.decode import (
     sliding_window_decode_labels_ncdhw,
     sliding_window_decode_ncdhw,
 )
-from mlx_generate_ctmr.maisi import MAISI_LABELS
 from mlx_generate_ctmr.mask_vae import (
     MASK_LOGIT_CHANNELS,
     PRODUCTION_MASK_VAE_CONSTRUCTOR,

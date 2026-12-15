@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import cast
 
 import numpy as np
+from medmlx_core.maisi import maisi_label
 from medmlx_core.transforms import orient
 from medmlx_core.volumes import read_volume
 
 from mlx_generate_ctmr._arrays import Float64Array, HostArray, IntArray
-from mlx_generate_ctmr.maisi import maisi_label
 from mlx_generate_ctmr.mask_condition import normalize_body_region_indices
 
 

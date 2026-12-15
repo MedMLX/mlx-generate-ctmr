@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -11,6 +12,7 @@ from _torch import from_numpy
 from medmlx_core.ops import as_fp32
 from monai.inferers.inferer import SlidingWindowInferer
 
+from mlx_generate_ctmr import decode
 from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.decode import (
     DEFAULT_OVERLAP,
@@ -18,6 +20,7 @@ from mlx_generate_ctmr.decode import (
     sliding_window_ncdhw,
 )
 from mlx_generate_ctmr.maisi_mlx_feasibility import VAE_ATOL, VAE_RTOL
+from mlx_generate_ctmr.maisi_mlx_from_mask import PRODUCTION_VAE_CONSTRUCTOR
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -91,3 +94,46 @@ def test_window_blending_matches_pinned_monai(
     if not window_dependent:
         untiled = as_numpy(_nearest_x4(latent, mx))
         np.testing.assert_allclose(actual, untiled, rtol=VAE_RTOL, atol=VAE_ATOL)
+
+
+@pytest.mark.parametrize("spatial", [(2, 2, 5), (5, 5, 5)])
+def test_decode_tiles_like_nv_generate_dynamic_infer(
+    mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch, spatial: tuple[int, int, int]
+) -> None:
+    """Decode in one pass when the latent has no more voxels than the window.
+
+    NV-Generate's ``dynamic_infer`` compares voxel counts: a (2, 2, 5) latent
+    decodes in one pass against a (4, 4, 4) window although its last axis is
+    longer, and a (5, 5, 5) latent is tiled with the window clamped to it.
+    """
+    roi = (4, 4, 4)
+    latent = _ramp_latent(spatial, mx)
+
+    def window_dependent_vae(
+        window: Array, *_args: object, **_kwargs: object
+    ) -> tuple[Array, Array]:
+        """Decode like the window-dependent Torch fixture decoder."""
+        return window, _nearest_x4(window, mx) + mx.mean(window)
+
+    monkeypatch.setattr(decode, "decode_vae_ncdhw", window_dependent_vae)
+    actual = as_numpy(
+        decode.sliding_window_decode_ncdhw(
+            latent, {}, constructor=PRODUCTION_VAE_CONSTRUCTOR, mx=mx, roi=roi
+        )
+    )
+    images = from_numpy(as_numpy(latent))
+    network = _TorchDecoder(window_dependent=True)
+    with torch.inference_mode():
+        if images[0:1, 0:1].numel() <= math.prod(roi):
+            expected = cast(torch.Tensor, network(images))
+        else:
+            inferer = SlidingWindowInferer(
+                roi_size=[min(window, size) for window, size in zip(roi, spatial, strict=True)],
+                sw_batch_size=1,
+                overlap=DEFAULT_OVERLAP,
+                mode="gaussian",
+                sigma_scale=0.125,
+                progress=False,
+            )
+            expected = cast(torch.Tensor, inferer(images, network))
+    np.testing.assert_allclose(actual, expected.numpy(), rtol=VAE_RTOL, atol=VAE_ATOL)

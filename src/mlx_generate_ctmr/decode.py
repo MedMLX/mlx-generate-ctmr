@@ -33,6 +33,16 @@ DEFAULT_LABEL_CHANNEL_CHUNK = 16
 Z_SCALE = 4
 
 
+def fits_one_window(latent: Sequence[int], roi: Sequence[int]) -> bool:
+    """Whether a latent is decoded in one pass instead of tiled.
+
+    NV-Generate's ``dynamic_infer`` (``scripts/utils.py``) compares voxel counts,
+    not axes: the 64x64x32 latent of a 256x256x128 CT decodes in one pass against
+    the 48x48x64 window although two of its axes exceed it.
+    """
+    return math.prod(latent) <= math.prod(roi)
+
+
 def scan_interval(
     image_size: Sequence[int],
     roi: Sequence[int],
@@ -360,7 +370,7 @@ def sliding_window_decode_ncdhw(
     )
 
     spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
-    if all(size <= window for size, window in zip(spatial, roi_size, strict=True)):
+    if fits_one_window(spatial, roi_size):
         decoded = decode_fn(scaled)
         mx.eval(decoded)
         return decoded
@@ -418,7 +428,7 @@ def sliding_window_decode_labels_ncdhw(
         else mx.compile(_decode_window)
     )
     spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
-    if all(size <= window for size, window in zip(spatial, roi_size, strict=True)):
+    if fits_one_window(spatial, roi_size):
         decoded = decode_fn(scaled)
         if int(decoded.shape[1]) != len(lookup_np):
             raise ValueError(

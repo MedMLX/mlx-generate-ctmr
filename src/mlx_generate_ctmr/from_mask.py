@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from medmlx_core.layout import require_ncdhw
+from medmlx_core.maisi import MAISI_LABELS
 from medmlx_core.ops import as_fp32
 
 from mlx_generate_ctmr import fast_fp16, fast_fp32
@@ -43,10 +44,10 @@ from mlx_generate_ctmr.decode import (
     DEFAULT_OVERLAP,
     DEFAULT_ROI_SIZE,
     Z_SCALE,
+    fits_one_window,
     sliding_window_decode_ncdhw,
     to_hu_ncdhw,
 )
-from mlx_generate_ctmr.maisi import MAISI_LABELS
 from mlx_generate_ctmr.maisi_mlx_weights import MASK_AUTOENCODER_SCALE_FACTOR
 from mlx_generate_ctmr.precision import vae_arithmetic
 from mlx_generate_ctmr.rflow import (
@@ -285,13 +286,8 @@ def decode_ct_latent_ncdhw(
     hu = to_hu_ncdhw(decoded, as_fp32(sampled.label, mx), mx)
     mx.eval(hu)
     hu_s = time.perf_counter() - hu_started
-    spatial = tuple(int(dim) for dim in decoded.shape[2:])
-    roi_image = tuple(int(axis) * Z_SCALE for axis in roi)
-    seam = (
-        SEAM_NOT_APPLICABLE
-        if all(size <= bound for size, bound in zip(spatial, roi_image, strict=True))
-        else "tiled"
-    )
+    latent_spatial = tuple(int(dim) for dim in sampled.latent.shape[2:])
+    seam = SEAM_NOT_APPLICABLE if fits_one_window(latent_spatial, roi) else "tiled"
     return FromMaskArrays(
         latent=sampled.latent,
         decoded=decoded,

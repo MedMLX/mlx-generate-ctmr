@@ -514,15 +514,17 @@ def vae_resblock_ncdhw(
     """
     # At the released CT resolution a single 64-channel feature map exceeds
     # 2 GiB in FP32. The 64/128-channel NAX convolutions use unsplit tap reductions.
+    # The 64-channel hidden map is probed through a temporary view: a named
+    # reference would keep the block input alive past ``state.pop()`` and add a
+    # full-resolution feature map to the decoder's peak.
     shape = state[0].shape
-    hidden_probe = state[0] if shape[1] == 64 else state[0][:, :64]
     if (
         shape[0] == 1 and shape[1] in (64, 128) and conv1[0].shape[0] == 64
         and conv2[0].shape == (64, 64, 3, 3, 3) and num_groups == 32
         and math.prod(shape[2:]) * 64 * 4 >= _VAE_SLAB_THRESHOLD
         and shape[3] * shape[4] % 4 == 0 and _use_nax(state[0], conv1[0], mx, half=half)
         and native_group_norm_eligible(state[0], num_groups)
-        and native_group_norm_eligible(hidden_probe, num_groups)
+        and native_group_norm_eligible(state[0][:, :64], num_groups)
     ):
         return _slabbed_vae_resblock(
             state,

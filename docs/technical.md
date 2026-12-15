@@ -1,5 +1,14 @@
 # Technical notes
 
+## VAE decode windows
+
+As in NV-Generate's `dynamic_infer`, a latent with no more voxels than the decode
+window is decoded in one pass. A larger latent is tiled with Gaussian blending, the
+window clamped to the latent on each axis. The default windows are 48×48×64 latent
+voxels for CT and 80³ for MR. The 64×64×32 latent of a 256×256×128 CT therefore
+decodes in one pass, although two of its axes are longer than the window, and a
+256³ CT decodes in four windows.
+
 ## 256³ CT from a mask
 
 On an M5 Max, the peak MLX allocation fell from **9.33 to 7.56 GiB** during
@@ -57,8 +66,8 @@ their reordered copy before the blending accumulator evaluates.
 | 256³ mask decode (s) | 17.7 | 7.2 |
 
 A complete paired run (two anatomy entries, one size control, seed 0, 1000 mask
-steps, 30 CT steps, intensity QC off) took 243 s. Its mask stage peaked at 18.0 GB,
-the CT stage at 8.1 GB, and the process footprint at 20.1 GB.
+steps, 30 CT steps, intensity QC off) took 183 s and peaked at 8.6 GB during mask
+generation. CT generation from the same 256³ mask peaked at 8.1 GB.
 
 The phase route reorders float32 sums. On the released weights with a standard
 normal input, its outputs differed from the unfold by at most 2.6e-6 at magnitudes
@@ -76,6 +85,6 @@ default `fast-fp32` precision.
 ## Released MRI measurements
 
 With MLX 0.32.5, released weights, seed 0, 30 steps and default `fast-fp32`
-precision, `mlx-generate-ctmr-mr-brain` peaked at 8.1 GiB on a 256×256×128
-grid with guided batch 2. General `mlx-generate-ctmr-mr` peaked at 8.1 GiB
+precision, `mlx-generate-ctmr-mr-brain` peaked at 7.0 GB on a 256×256×128
+grid with guided batch 2. General `mlx-generate-ctmr-mr` peaked at 7.5 GB
 on a 128×256×256 grid. Both figures are whole-run MLX allocations.
