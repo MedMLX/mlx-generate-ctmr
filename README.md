@@ -7,7 +7,7 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 [![PyPI](https://img.shields.io/pypi/v/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-generate-ctmr.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.3/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/mlx-generate-ctmr)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -26,7 +26,7 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-generate-ctmr-ct` | 1.9 GB | 18.0 GB | 256³ paired CT and labels; 8.1 GB for CT from a mask |
+| `mlx-generate-ctmr-ct` | 1.9 GB | 18.0 GB | 256³ paired CT and labels, 8.1 GB for CT from a mask on an M5 Max |
 | `mlx-generate-ctmr-mr-brain` | 806 MB | 8.7 GB | 256×256×128 MR-Brain, guided batch 2 |
 | `mlx-generate-ctmr-mr` | 806 MB | 8.7 GB | 128×256×256 general MR |
 
@@ -38,7 +38,7 @@ give the precision and settings of these measurements.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "mlx-generate-ctmr>=0.8.2"
+uv pip install "mlx-generate-ctmr>=0.8.3"
 ```
 
 ## Run
@@ -255,4 +255,4 @@ For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-wor
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.2/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. General-MR weights have noncommercial terms; CT component terms require publisher clarification.
+[Apache-2.0](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.3/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.8.3/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. General-MR weights have noncommercial terms; CT component terms require publisher clarification.
