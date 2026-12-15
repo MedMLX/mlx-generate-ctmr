@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pytest
@@ -310,3 +310,98 @@ def test_unet_fits_single_slab_and_disable_env_attention(
     monkeypatch.setenv("MLX_GENERATE_NAX_CONV", "0")
     q = metal.zeros((1, 16, 32), dtype=metal.float32)
     assert not flash_eligible(q, q, 1, metal, disable_env="MLX_GENERATE_NAX_CONV")
+
+
+def test_slabbed_vae_resblock_chunk_aligned_partials_and_eligibility_guard(
+    metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunk-aligned planes use group_norm_affine_from_partials and respect the size guard."""
+    from medmlx_core.nax_conv import nax_available
+
+    from mlx_generate_ctmr import fast_fp32
+
+    if not nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
+        pytest.skip("NAX convolution needs an M5-class GPU")
+    rng = np.random.default_rng(41)
+
+    def values(*shape: int) -> Array:
+        return metal.array((0.05 * rng.standard_normal(shape)).astype(np.float32))
+
+    # 128 * 128 == 16384 (GROUP_NORM_CHUNK); depth 10 splits across 8 + 2 slabs (~41 MB).
+    image = values(1, 64, 10, 128, 128)
+    conv1 = (values(64, 64, 3, 3, 3), values(64))
+    conv2 = (values(64, 64, 3, 3, 3), values(64))
+    norm1, norm2 = (values(64), values(64)), (values(64), values(64))
+
+    def result() -> NDArray[np.uint32]:
+        output = fast_fp32.vae_resblock_ncdhw(
+            [image], conv1, conv2, norm1, norm2, None, num_groups=32, eps=1e-6, mx=metal
+        )
+        return np.asarray(output, dtype=np.float32).view(np.uint32)
+
+    reference = result()
+    monkeypatch.setattr(fast_fp32, "_VAE_SLAB_THRESHOLD", 0)
+    np.testing.assert_array_equal(result(), reference)
+
+    # Ineligible GroupNorm shapes must bypass _slabbed_vae_resblock instead of failing in core.
+    def _ineligible(_arr: object, _groups: int) -> bool:
+        return False
+
+    monkeypatch.setattr(fast_fp32, "native_group_norm_eligible", _ineligible)
+
+    def forbid_slabbed(*_args: object, **_kwargs: object) -> Array:
+        raise AssertionError("_slabbed_vae_resblock must not run for ineligible GroupNorm shapes")
+
+    monkeypatch.setattr(fast_fp32, "_slabbed_vae_resblock", forbid_slabbed)
+    small = values(1, 64, 2, 4, 4)
+    fallback = fast_fp32.vae_resblock_ncdhw(
+        [small], conv1, conv2, norm1, norm2, None, num_groups=32, eps=1e-6, mx=metal
+    )
+    assert np.isfinite(np.asarray(fallback, dtype=np.float32)).all()
+
+
+def test_packed_weight_cache_ignores_stale_weakref_eviction(
+    metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dropping and reallocating at the same id must not evict the newer weight's packed entry."""
+    import gc
+    import weakref
+
+    from medmlx_core.nax_conv import nax_available, pack_weight
+
+    from mlx_generate_ctmr import fast_fp32
+
+    if not nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
+        pytest.skip("NAX convolution needs an M5-class GPU")
+    w1 = metal.ones((32, 32, 3, 3, 3), dtype=metal.float32)
+    w2 = metal.zeros((32, 32, 3, 3, 3), dtype=metal.float32)
+    x = metal.zeros((1, 32, 4, 4, 4), dtype=metal.float32)
+    bias = metal.zeros((32,), dtype=metal.float32)
+    pack_calls = 0
+
+    def counting_pack(
+        weight: Array, mx: MlxRuntime, *, layout: Literal["ncdhw", "ndhwc"] = "ncdhw"
+    ) -> Array:
+        nonlocal pack_calls
+        pack_calls += 1
+        return pack_weight(weight, mx, layout=layout)
+
+    def _same_id(_obj: object) -> int:
+        return 0xDEAD_BEEF
+
+    monkeypatch.setattr(fast_fp32, "_core_pack_weight", counting_pack)
+    fast_fp32.drop_packed_weights([w1, w2])
+    # Force w1 and w2 to collide on id() in _pack to simulate address reuse after GC.
+    monkeypatch.setattr(fast_fp32, "id", _same_id, raising=False)
+    ref1 = weakref.ref(w1)
+    fast_fp32.conv3d_ncdhw(x, w1, bias, padding=1, mx=metal)
+    assert pack_calls == 1
+    fast_fp32.drop_packed_weights([w1])
+    fast_fp32.conv3d_ncdhw(x, w2, bias, padding=1, mx=metal)
+    assert pack_calls == 2
+    del w1
+    gc.collect()
+    assert ref1() is None
+    fast_fp32.conv3d_ncdhw(x, w2, bias, padding=1, mx=metal)
+    assert pack_calls == 2
+    fast_fp32.drop_packed_weights([w2])

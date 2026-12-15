@@ -266,7 +266,7 @@ def sliding_window_decode_ncdhw(
     decode_fn = _decode_window if arithmetic is fast_fp32 else mx.compile(_decode_window)
 
     spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
-    if _prod(spatial) <= _prod(roi_size):
+    if all(size <= window for size, window in zip(spatial, roi_size, strict=True)):
         decoded = decode_fn(scaled)
         mx.eval(decoded)
         return decoded
@@ -312,7 +312,7 @@ def sliding_window_decode_labels_ncdhw(
 
     decode_fn = _decode_window if arithmetic is fast_fp32 else mx.compile(_decode_window)
     spatial = (int(scaled.shape[2]), int(scaled.shape[3]), int(scaled.shape[4]))
-    if _prod(spatial) <= _prod(roi_size):
+    if all(size <= window for size, window in zip(spatial, roi_size, strict=True)):
         decoded = decode_fn(scaled)
         indices = mx.argmax(decoded.astype(mx.float32), axis=1, keepdims=True)
         labels = lookup_mx[indices]
@@ -445,11 +445,3 @@ def _spatial3(values: Sequence[int], *, name: str) -> tuple[int, int, int]:
     if any(size < 1 for size in spatial):
         raise ValueError(f"{name} must be positive; got {spatial}")
     return spatial
-
-
-def _prod(values: Sequence[int]) -> int:
-    """Multiply the dimensions in a spatial sequence."""
-    total = 1
-    for value in values:
-        total *= int(value)
-    return total

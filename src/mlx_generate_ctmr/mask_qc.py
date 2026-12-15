@@ -28,6 +28,7 @@ from typing import cast
 
 import numpy as np
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.files import publish
 from medmlx_core.maisi import (
     MaisiLabel,
     list_maisi_labels,
@@ -242,10 +243,8 @@ def validate_write_and_require_maisi_mask(
         orientation=orientation,
         anatomy=anatomy,
     )
-    path.write_text(
-        json.dumps(receipt.to_payload(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    serialized = json.dumps(receipt.to_payload(), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    publish({path: lambda staged: staged.write_text(serialized, encoding="utf-8")})
     failed = next(
         (check for check in receipt.checks if check.verdict is not MaisiMaskQcVerdict.PASS),
         None,

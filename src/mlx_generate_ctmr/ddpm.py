@@ -1,14 +1,4 @@
-"""Image DDPM schedule and reverse step for ``ddpm-ct``. No MLX import at load.
-
-``ddpm-ct`` is the released NV-Generate-CT alternative to ``rflow-ct``: the same
-autoencoder with a DDPM-scheduled, body-region-conditioned diffusion UNet and
-ControlNet (``diff_unet_3d_ddpm-ct.pt`` / ``controlnet_3d_ddpm-ct.pt``), sampled
-over the full 1,000-step reverse trajectory. This module is independent of
-``mask_ddpm.py`` (the mask-generation DDPM destination): the two share the same
-scaled-linear-beta hyperparameters by upstream coincidence, not by code reuse,
-and are pinned and tested separately like the rest of this package's per-destination
-modules (``rflow.py`` vs. mask generation, ``source_fp32.py`` vs. ``source_vae.py``).
-"""
+"""Shared DDPM schedule and step primitives for ``mask_ddpm``. No MLX import at load."""
 
 from __future__ import annotations
 
@@ -20,7 +10,6 @@ if TYPE_CHECKING:
     from mlx_generate_ctmr._types import Array
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
@@ -29,20 +18,8 @@ from medmlx_core.layout import require_ncdhw
 from mlx_generate_ctmr._arrays import FloatArray
 
 NUM_TRAIN_TIMESTEPS = 1000
-NUM_INFERENCE_STEPS = 1000
 BETA_START = 0.0015
 BETA_END = 0.0195
-PREDICTION_TYPE = "epsilon"
-VARIANCE_TYPE = "fixed_small"
-
-
-@dataclass(frozen=True, slots=True)
-class DdpmSchedule:
-    """Pinned fp32 ``ddpm-ct`` schedule: scaled-linear beta, full reverse trajectory."""
-
-    betas: FloatArray
-    alphas: FloatArray
-    alphas_cumprod: FloatArray
 
 
 def build_scaled_linear_schedule_arrays(
@@ -68,29 +45,6 @@ def build_scaled_linear_schedule_arrays(
     # The source CPU scheduler accumulates cumprod in double and stores fp32.
     alphas_cumprod = np.cumprod(alphas, dtype=np.float64).astype(np.float32)
     return betas, alphas, alphas_cumprod
-
-
-def build_ddpm_schedule(
-    *,
-    num_train_timesteps: int = NUM_TRAIN_TIMESTEPS,
-    beta_start: float = BETA_START,
-    beta_end: float = BETA_END,
-) -> DdpmSchedule:
-    """Rebuild the pinned ``ddpm-ct`` scaled-linear-beta DDPM schedule in fp32."""
-
-    if int(num_train_timesteps) != NUM_TRAIN_TIMESTEPS:
-        raise ValueError(f"ddpm-ct requires num_train_timesteps={NUM_TRAIN_TIMESTEPS}")
-    if float(beta_start) != BETA_START:
-        raise ValueError(f"ddpm-ct requires beta_start={BETA_START}")
-    if float(beta_end) != BETA_END:
-        raise ValueError(f"ddpm-ct requires beta_end={BETA_END}")
-
-    betas, alphas, alphas_cumprod = build_scaled_linear_schedule_arrays(
-        num_train_timesteps=num_train_timesteps,
-        beta_start=beta_start,
-        beta_end=beta_end,
-    )
-    return DdpmSchedule(betas=betas, alphas=alphas, alphas_cumprod=alphas_cumprod)
 
 
 @lru_cache(maxsize=2)
@@ -187,56 +141,6 @@ def ddpm_step_arrays(
     )
 
 
-def ddpm_step(
-    model_output: Array,
-    timestep: int,
-    sample: Array,
-    schedule: DdpmSchedule,
-    *,
-    mx: MlxRuntime,
-    noise: Array | None = None,
-) -> tuple[Array, Array]:
-    """One epsilon-prediction, fixed-small-variance, no-clip DDPM reverse step.
-
-    ``model_output`` is the predicted noise and ``sample`` the current latent, both
-    ``(N, C, D, H, W)``. ``timestep`` is an integer in ``0..len(schedule.betas)-1``.
-    Returns ``(prev, pred_original)``: the sample for the previous timestep and
-    the implied clean sample. Noise is added only for ``timestep > 0``; pass
-    ``noise`` (same shape as ``sample``) to make the step deterministic, otherwise
-    it is drawn from MLX's global RNG.
-    """
-
-    _validate_schedule(schedule)
-    return ddpm_step_arrays(
-        model_output,
-        timestep,
-        sample,
-        schedule.betas,
-        schedule.alphas,
-        schedule.alphas_cumprod,
-        label="ddpm-ct",
-        schedule_label="ddpm-ct",
-        mx=mx,
-        noise=noise,
-    )
-
-
-def init_latent_ncdhw(
-    shape: tuple[int, int, int, int, int],
-    *,
-    seed: int,
-    mx: MlxRuntime,
-) -> Array:
-    """Seeded fp32 ``mx.random.normal`` NCDHW image latent."""
-
-    if len(shape) != 5:
-        raise ValueError(f"ddpm-ct latent shape must be NCDHW; got {tuple(shape)}")
-    mx.random.seed(int(seed))
-    latent = mx.random.normal(tuple(int(dim) for dim in shape)).astype(mx.float32)
-    require_ncdhw(latent, name="ddpm-ct latent noise")
-    return latent
-
-
 def run_ddpm_loop(
     latent: Array,
     predict_eps: Callable[[Array, int], Array],
@@ -272,44 +176,6 @@ def run_ddpm_loop(
     return hidden
 
 
-def sample_ddpm(
-    latent: Array,
-    predict_eps: Callable[[Array, int], Array],
-    schedule: DdpmSchedule | None = None,
-    *,
-    mx: MlxRuntime,
-    step_noises: list[Array] | None = None,
-) -> Array:
-    """Run the full 999..0 ``ddpm-ct`` reverse loop, evaluating after every step.
-
-    ``predict_eps(z, t)`` returns the model's noise estimate for latent ``z`` at
-    integer timestep ``t``. ``step_noises``, if given, holds one pre-drawn noise
-    array per step (1000 entries, in loop order) for reproducible runs. The final
-    entry is unused because timestep 0 adds no noise.
-    """
-
-    require_ncdhw(latent, name="ddpm-ct latent")
-    if schedule is None:
-        schedule = build_ddpm_schedule()
-    _validate_schedule(schedule)
-    if step_noises is not None and len(step_noises) != NUM_INFERENCE_STEPS:
-        raise ValueError(
-            f"step_noises length {len(step_noises)} != num_inference_steps {NUM_INFERENCE_STEPS}"
-        )
-    return run_ddpm_loop(
-        latent,
-        predict_eps,
-        range(NUM_TRAIN_TIMESTEPS - 1, -1, -1),
-        schedule.betas,
-        schedule.alphas,
-        schedule.alphas_cumprod,
-        label="ddpm-ct",
-        schedule_label="ddpm-ct",
-        mx=mx,
-        step_noises=step_noises,
-    )
-
-
 def validate_scaled_linear_arrays(
     betas: FloatArray,
     alphas: FloatArray,
@@ -336,26 +202,12 @@ def validate_scaled_linear_arrays(
             raise ValueError(f"{label} {name} do not match the pinned schedule")
 
 
-def _validate_schedule(schedule: DdpmSchedule) -> None:
-    """Require the schedule arrays to be the pinned (1000,) float schedule bit-for-bit."""
-    validate_scaled_linear_arrays(
-        schedule.betas,
-        schedule.alphas,
-        schedule.alphas_cumprod,
-        label="ddpm-ct",
-    )
-
-
 __all__ = [
     "BETA_END",
     "BETA_START",
-    "NUM_INFERENCE_STEPS",
     "NUM_TRAIN_TIMESTEPS",
-    "PREDICTION_TYPE",
-    "VARIANCE_TYPE",
-    "DdpmSchedule",
-    "build_ddpm_schedule",
-    "ddpm_step",
-    "init_latent_ncdhw",
-    "sample_ddpm",
+    "build_scaled_linear_schedule_arrays",
+    "ddpm_step_arrays",
+    "run_ddpm_loop",
+    "validate_scaled_linear_arrays",
 ]

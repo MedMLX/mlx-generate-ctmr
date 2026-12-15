@@ -1,6 +1,6 @@
-The image and annotation tests use the HCC-TACE-Seg HCC_063 contrast CT, liver
-mask, and tumor mask at `~/.cache/medmlx/test-data/hcc_063_ct.nii.gz`,
-`hcc_063_liver.nii.gz`, and `hcc_063_tumor.nii.gz`. Image-derived reference
+The image and annotation tests use an external contrast CT, liver mask, and
+tumor mask configured via `MEDMLX_TEST_CT`, `MEDMLX_TEST_MASK`, and
+`MEDMLX_TEST_TUMOR` (and skip when unset). Image-derived reference
 arrays are written to `work/real-reference`, outside Git.
 
 Run `scripts/record_real_model_references.py` with MONAI 1.6.0, Torch 2.14,

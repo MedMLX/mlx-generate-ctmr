@@ -43,3 +43,19 @@ def test_intensity_adjudication_matches_pinned_source(
             expected["low_thresh"],
             expected["high_thresh"],
         )
+
+
+def test_adjudicate_ct_intensity_rejects_nan_median(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A NaN median must be rejected rather than passing out-of-range comparisons."""
+    import numpy as np
+
+    def _nan_median(_values: object) -> float:
+        return float(np.nan)
+
+    monkeypatch.setattr(np, "median", _nan_median)
+    image = np.zeros((4, 4, 4), dtype=np.float64)
+    labels = np.ones((4, 4, 4), dtype=np.int16)
+    decision = adjudicate_ct_intensity(image, labels, load_ct_statistics())
+    liver = next(region for region in decision.regions if region.region.name == "liver")
+    assert liver.verdict is CtQcVerdict.REJECT
+    assert decision.verdict is CtQcVerdict.REJECT

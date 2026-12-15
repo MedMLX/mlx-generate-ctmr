@@ -8,6 +8,7 @@ from types import TracebackType
 from typing import Self, cast
 
 import numpy as np
+import pytest
 
 from mlx_generate_ctmr._arrays import HostArray
 
@@ -68,6 +69,8 @@ def boundary_arrays(directory: Path, boundary: str) -> dict[str, HostArray]:
         if boundary == "controlnet"
         else directory / f"{boundary}.npz"
     )
+    if not path.is_file():
+        pytest.skip(f"Missing boundary fixture {path}")
     with np.load(path, allow_pickle=False) as archive:
         arrays = {name: cast(HostArray, np.array(archive[name])) for name in archive.files}
     source = {"vae": "vae", "controlnet": "controlnet", "diffusion": "unet"}.get(boundary)

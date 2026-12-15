@@ -1,4 +1,4 @@
-"""Image (``ddpm-ct``) and paired-mask DDPM schedules, steps and loops against pinned MONAI."""
+"""Paired-mask DDPM schedule, steps and loops against pinned MONAI."""
 
 from __future__ import annotations
 
@@ -11,13 +11,11 @@ import torch
 from _torch import DDPMSchedule, from_numpy
 from monai.networks.schedulers.ddpm import DDPMScheduler
 
-from mlx_generate_ctmr import ddpm, mask_ddpm
+from mlx_generate_ctmr import mask_ddpm
 from mlx_generate_ctmr._arrays import HostArray, as_numpy
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
-
-    from mlx_generate_ctmr._types import Array
 
 
 def _monai(steps: int = 1000) -> DDPMScheduler:
@@ -45,12 +43,11 @@ def _fix_torch_noise(monkeypatch: pytest.MonkeyPatch, noises: Iterator[HostArray
 
 
 def test_schedules_match_pinned_monai() -> None:
-    """Compare both DDPM coefficient tables and the mask timestep order with MONAI."""
+    """Compare the mask DDPM coefficient tables and timestep order with MONAI."""
     reference = cast(DDPMSchedule, _monai())
-    image, mask = ddpm.build_ddpm_schedule(), mask_ddpm.build_mask_ddpm_schedule()
+    mask = mask_ddpm.build_mask_ddpm_schedule()
     for name in ("betas", "alphas", "alphas_cumprod"):
         expected = getattr(reference, name).numpy()
-        np.testing.assert_array_equal(getattr(image, name), expected, err_msg=name)
         np.testing.assert_allclose(getattr(mask, name), expected, rtol=1e-5, atol=1e-8)
     np.testing.assert_array_equal(mask.timesteps, np.arange(999, -1, -1, dtype=np.int64))
 
@@ -59,51 +56,20 @@ def test_schedules_match_pinned_monai() -> None:
 def test_ddpm_steps_match_monai_with_fixed_noise(
     mx: MlxRuntime, timestep: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Compare one image and one mask DDPM step with MONAI using fixed noise."""
+    """Compare one mask DDPM step with MONAI using fixed noise."""
     sample, epsilon, noise = np.random.default_rng(991).normal(size=(3, 1, 4, 2, 2, 2))
     sample, epsilon, noise = (value.astype(np.float32) for value in (sample, epsilon, noise))
-    _fix_torch_noise(monkeypatch, iter([noise] * 2))
-    expected, expected_origin = _monai().step(from_numpy(epsilon), timestep, from_numpy(sample))
-    inputs = (mx.array(epsilon), timestep, mx.array(sample))
-    image, image_origin = ddpm.ddpm_step(
-        *inputs, ddpm.build_ddpm_schedule(), mx=mx, noise=mx.array(noise)
-    )
+    _fix_torch_noise(monkeypatch, iter([noise]))
+    expected, _ = _monai().step(from_numpy(epsilon), timestep, from_numpy(sample))
     masked, _ = mask_ddpm.ddpm_step(
-        *inputs, mask_ddpm.build_mask_ddpm_schedule(), mx=mx, noise=mx.array(noise)
-    )
-    pairs = ((image, expected), (image_origin, expected_origin), (masked, expected))
-    for actual, reference in pairs:
-        np.testing.assert_allclose(as_numpy(actual), reference.numpy(), rtol=1e-5, atol=1e-6)
-
-
-def test_ddpm_full_trajectory_matches_monai_with_fixed_noise(
-    mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Run the complete image 999..0 loop against MONAI's scheduler step-by-step."""
-    rng = np.random.default_rng(1234)
-    sample = rng.normal(size=(1, 2, 2, 2, 2)).astype(np.float32)
-    noises = [rng.normal(size=sample.shape).astype(np.float32) for _ in range(1000)]
-    weight = rng.normal(size=sample.shape).astype(np.float32) * 0.01
-    _fix_torch_noise(monkeypatch, iter(noises))
-    scheduler = _monai()
-    torch_sample = from_numpy(sample)
-    for timestep in range(999, -1, -1):
-        torch_sample, _ = scheduler.step(torch_sample * from_numpy(weight), timestep, torch_sample)
-    array = mx.array
-    mlx_weight = array(weight)
-
-    def predict_eps(current: Array, _timestep: int) -> Array:
-        """Predict deterministic diffusion noise from the current latent."""
-        return current * mlx_weight
-
-    actual = ddpm.sample_ddpm(
-        array(sample),
-        predict_eps,
-        ddpm.build_ddpm_schedule(),
+        mx.array(epsilon),
+        timestep,
+        mx.array(sample),
+        mask_ddpm.build_mask_ddpm_schedule(),
         mx=mx,
-        step_noises=[array(noise) for noise in noises],
+        noise=mx.array(noise),
     )
-    np.testing.assert_allclose(as_numpy(actual), torch_sample.numpy(), rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(as_numpy(masked), expected.numpy(), rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("steps", [1, 7, 30, 999])

@@ -62,9 +62,7 @@ def load_network(
     """
 
     get_configuration(configuration)
-    if catalog is None:
-        require_configuration(path.parent, configuration=configuration)
-    else:
+    if catalog is not None:
         validate_catalog(catalog, require_pinned_inventory=False, configuration=configuration)
 
     return _load_with_catalog(
@@ -73,11 +71,6 @@ def load_network(
         mx=mx,
         catalog=load_catalog(configuration) if catalog is None else cast(Catalog, catalog),
     )
-
-
-def require_configuration(directory: Path, *, configuration: str = "ct") -> None:
-    """Validate the selected fixed architecture; conversion receipts are not required."""
-    get_configuration(configuration)
 
 
 def load_mask_network(
@@ -159,12 +152,13 @@ def _load_with_catalog(
                     f"{path.name} tensor {name} must be finite float32 with shape {expected}; "
                     f"got {array.dtype} {array.shape}"
                 )
-            if layout == LAYOUT_CONV3D_W:
-                array = np.transpose(array, (0, 4, 1, 2, 3))
-            elif layout == MASK_LAYOUT_CONV_TRANSPOSE3D_W:
-                array = np.transpose(array, (4, 0, 1, 2, 3))
-            weights[name] = mx.array(array, dtype=mx.float32)
+            weight = mx.array(array, dtype=mx.float32)
             del array
+            if layout == LAYOUT_CONV3D_W:
+                weight = mx.transpose(weight, (0, 4, 1, 2, 3))
+            elif layout == MASK_LAYOUT_CONV_TRANSPOSE3D_W:
+                weight = mx.transpose(weight, (4, 0, 1, 2, 3))
+            weights[name] = weight
     return weights, scale_factor
 
 

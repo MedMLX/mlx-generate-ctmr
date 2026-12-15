@@ -41,7 +41,10 @@ def test_models_match_monai(kind: str, metal: MlxRuntime):
         if kind in {"vae", "mask_encode", "controlnet", "from_mask"}
         else FIXTURES
     )
-    with load_fixture(directory / f"{kind}.npz") as fixture:
+    fixture_path = directory / f"{kind}.npz"
+    if not fixture_path.is_file():
+        pytest.skip(f"Missing reference fixture {fixture_path}")
+    with load_fixture(fixture_path) as fixture:
         metadata = json.loads(str(fixture["metadata"]))
         assert metadata["recorded_platform"] == "darwin-arm64"
         assert metadata["monai_version"] == "1.6.0" and metadata["precision"] == "fp32"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
+from medmlx_core.files import publish
 from medmlx_core.outputs import artifact
 from medmlx_core.runtime import import_mlx
 from medmlx_core.volumes import write_volume
@@ -40,7 +40,6 @@ from mlx_generate_ctmr.maisi_mlx_weights import load_catalog
 from mlx_generate_ctmr.weights import (
     load_network,
     network_file,
-    require_configuration,
 )
 
 type PathArg = str | PathLike[str]
@@ -215,7 +214,7 @@ def check_image_request(
     latent = tuple(axis // 4 for axis in size)
     window = (
         latent
-        if math.prod(latent) <= math.prod(roi)
+        if all(axis <= bound for axis, bound in zip(latent, roi, strict=True))
         else tuple(min(axis, bound) for axis, bound in zip(latent, roi, strict=True))
     )
     split_length = window[int(constructor["dim_split"])]
@@ -278,14 +277,6 @@ def run_image(request: ImageRequest, *, weights_path: PathArg) -> RunResult[str]
         label=f"NV-Generate-{configuration} weights",
         hint="Download the matching safetensors weights from MedMLX/mlx-generate-ctmr.",
     )
-    try:
-        require_configuration(directory, configuration=configuration)
-    except InvalidInputError as exc:
-        raise AssetNotReadyError(
-            str(exc),
-            reason=str(exc),
-            hint="Download the matching safetensors weights and conversion.json.",
-        ) from exc
     if request.destination.parent == directory:
         raise InvalidInputError("output_dir must differ from weights_path")
     return _execute_image(
@@ -330,10 +321,13 @@ def _execute_image(
     requested grid; the affine comes from the sampler. Raises ModelExecutionError
     if sampling, validation or saving fails.
     """
+    from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
+
     started = time.perf_counter()
     mx = import_mlx()
     previous_cache_limit = mx.set_cache_limit(_STAGE_CACHE_LIMIT)
     mx.reset_peak_memory()
+    vae: dict[str, Array] = {}
     try:
         sampled, diffusion_load_s = _sample_owned_image_latent(
             directory, config, mx, size=size, spacing=spacing, modality=modality,
@@ -353,11 +347,15 @@ def _execute_image(
         mx.clear_cache()
         if result.image.shape != (1, 1, *size) or result.image.dtype != np.int16:
             raise ValueError("image-only output does not match the requested grid/int16 dtype")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        write_volume(destination, result.image[0, 0], result.affine, dtype=np.int16)
+        publish({
+            destination: lambda staged: write_volume(
+                staged, result.image[0, 0], result.affine, dtype=np.int16
+            )
+        })
     except (OSError, RuntimeError, ValueError) as exc:
         raise ModelExecutionError(f"NV-Generate-{config.name} MLX failed: {exc}") from exc
     finally:
+        drop_packed_weights(vae.values())
         mx.set_cache_limit(previous_cache_limit)
     return {
         "outputs": {"image": destination.as_posix()},

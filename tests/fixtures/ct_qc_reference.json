@@ -1,6 +1,6 @@
 {
   "source_revision": "5cb04e82fed71f2fe64a2617ab695be1f5a37fea",
-  "source": "HCC-TACE-Seg HCC_063 contrast CT, liver and tumor",
+  "source": "HCC-TACE-Seg contrast CT, liver and tumor",
   "cases": {
     "accept": {
       "liver": {

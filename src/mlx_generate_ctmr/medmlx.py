@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
     from mlx_generate_ctmr._types import Array, VaeConstructor
+    from mlx_generate_ctmr.image_runner import ImageRequest
 
 import numpy as np
 from medmlx_core.errors import (
@@ -39,6 +40,7 @@ from medmlx_core.errors import (
     MissingDependencyError,
     ModelExecutionError,
 )
+from medmlx_core.files import publish
 from medmlx_core.geometry import same_grid
 from medmlx_core.maisi import (
     MAISI_LABELS,
@@ -51,7 +53,7 @@ from medmlx_core.maisi import (
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.runtime import import_mlx, mlx_default_device_name, probe_mlx_runtime
 from medmlx_core.transforms import orient, orientation_transform
-from medmlx_core.volumes import read_volume, write_like, write_volume
+from medmlx_core.volumes import read_volume, write_volume
 
 from mlx_generate_ctmr._morphology import fill_label_envelope_holes
 from mlx_generate_ctmr._records import (
@@ -442,6 +444,8 @@ def run(
             raise InvalidInputError(f"Invalid CT QC statistics: {error}") from error
         # Each QC attempt writes its own outputs; refuse any conflict before the first.
         planned_outputs = [attempt_directory(output, index) for index in range(ct_qc_max_attempts)]
+    image_request: ImageRequest | None = None
+    prevalidated_ct: tuple[_Options, Path | None] | None = None
     # Check every argument before downloading weights, so a typo fails at once.
     if config.name is Configuration.CT:
         options, resolved_mask = _check_ct_request(
@@ -471,6 +475,7 @@ def run(
             mask_database_path=mask_database_path,
             mask_directory=mask_directory,
         )
+        prevalidated_ct = (options, resolved_mask)
     else:
         from mlx_generate_ctmr.image_runner import check_image_request
 
@@ -492,7 +497,7 @@ def run(
             raise InvalidInputError("MR image generation does not accept mask or anatomy controls")
         if generation_mode not in {None, "image"}:
             raise InvalidInputError("MR configurations require generation_mode='image'")
-        check_image_request(
+        image_request = check_image_request(
             output_dir=output,
             configuration=configuration,
             modality=modality,
@@ -588,6 +593,8 @@ def run(
                     sliding_window_overlap=sliding_window_overlap,
                     autoencoder_tp_num_splits=autoencoder_tp_num_splits,
                     overwrite=overwrite,
+                    _prevalidated_ct=prevalidated_ct,
+                    _prevalidated_image=image_request,
                 )
         finally:
             _release_mlx_cache()
@@ -654,6 +661,8 @@ def _run_once(
     sliding_window_overlap: float | None = None,
     autoencoder_tp_num_splits: int | None = None,
     overwrite: bool = False,
+    _prevalidated_ct: tuple[_Options, Path | None] | None = None,
+    _prevalidated_image: ImageRequest | None = None,
 ) -> RunResult[str]:
     """Generate a synthetic CT and its MAISI label map on the MLX Metal GPU.
 
@@ -692,6 +701,10 @@ def _run_once(
     1000 mask DDPM steps. Every output requires human review and is not ground truth.
     """
 
+    if _prevalidated_image is not None:
+        from mlx_generate_ctmr.image_runner import run_image
+
+        return run_image(_prevalidated_image, weights_path=weights_path)
     config = get_configuration(configuration)
     config.modality_index(modality)
     if config.name is not Configuration.CT:
@@ -713,25 +726,28 @@ def _run_once(
             overwrite=overwrite,
         )
         return run_image(request, weights_path=weights_path)
-    options, resolved_mask = _check_ct_request(
-        guidance_scale=guidance_scale,
-        guidance_execution=guidance_execution,
-        label_map_path=label_map_path,
-        anatomy=anatomy,
-        anatomy_size=anatomy_size,
-        generation_mode=generation_mode,
-        body_regions=body_regions,
-        output_size=output_size,
-        spacing_mm=spacing_mm,
-        seed=seed,
-        num_inference_steps=num_inference_steps,
-        mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-        sliding_window_size=sliding_window_size,
-        sliding_window_overlap=sliding_window_overlap,
-        autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-    )
     output = Path(output_dir).expanduser().resolve()
-    _refuse_ct_outputs(output, resolved_mask, overwrite=overwrite)
+    if _prevalidated_ct is None:
+        options, resolved_mask = _check_ct_request(
+            guidance_scale=guidance_scale,
+            guidance_execution=guidance_execution,
+            label_map_path=label_map_path,
+            anatomy=anatomy,
+            anatomy_size=anatomy_size,
+            generation_mode=generation_mode,
+            body_regions=body_regions,
+            output_size=output_size,
+            spacing_mm=spacing_mm,
+            seed=seed,
+            num_inference_steps=num_inference_steps,
+            mask_generation_num_inference_steps=mask_generation_num_inference_steps,
+            sliding_window_size=sliding_window_size,
+            sliding_window_overlap=sliding_window_overlap,
+            autoencoder_tp_num_splits=autoencoder_tp_num_splits,
+        )
+        _refuse_ct_outputs(output, resolved_mask, overwrite=overwrite)
+    else:
+        options, resolved_mask = _prevalidated_ct
     weights_dir = require_weights_dir(
         weights_path,
         networks=_CT_NETWORKS,
@@ -852,7 +868,7 @@ def _check_ct_request(
     resolved_mask = Path(label_map_path).expanduser().resolve()
     if not resolved_mask.is_file():
         raise InvalidInputError(f"Missing MAISI mask: {resolved_mask}")
-    if not (resolved_mask.name.endswith(".nii") or resolved_mask.name.endswith(".nii.gz")):
+    if not resolved_mask.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError("MAISI label_map_path must be a .nii or .nii.gz NIfTI file")
     return options, resolved_mask
 
@@ -947,11 +963,17 @@ def _run_from_mask(
         raise
     # Write only an accepted mask: a rejected one must leave no output that
     # blocks a corrected rerun into the same directory.
-    output.mkdir(parents=True, exist_ok=True)
-    write_volume(prepared, mask_data, mask_affine, dtype=mask_data.dtype.type)
+    label = np.asarray(mask_data, dtype=np.int16)[None, None, ...]
+    raw_spacing = mask_facts["spacing"]
+    spacing_mm = (float(raw_spacing[0]), float(raw_spacing[1]), float(raw_spacing[2]))
+    affine = mask_affine
+    publish({
+        prepared: lambda staged: write_volume(
+            staged, mask_data, mask_affine, dtype=mask_data.dtype.type
+        )
+    })
     started = time.perf_counter()
     try:
-        label, spacing_mm, affine = load_mask_ncdhw(prepared)
         validate_write_and_require_maisi_mask(
             output / _MASK_QC,
             label[0, 0],
@@ -972,6 +994,9 @@ def _run_from_mask(
         default_device = mlx_default_device_name(mx)
         previous_cache_limit = mx.set_cache_limit(512 << 20)
         mx.reset_peak_memory()
+        from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
+
+        vae_weights: dict[str, Array] = {}
         try:
             sampled, diffusion_load_s = _sample_owned_ct_latent(
                 weights_dir, mx, label, spacing_mm, affine=affine, seed=seed, options=options,
@@ -988,11 +1013,10 @@ def _run_from_mask(
                 mx=mx, roi=roi, overlap=overlap,
             )
         finally:
+            drop_packed_weights(vae_weights.values())
             mx.set_cache_limit(previous_cache_limit)
         export_started = time.perf_counter()
         hu_host = np.asarray(result.hu, dtype=np.float32)
-        reference = read_volume(prepared, role="prepared mask", dtype=None)
-        write_like(output / _SYNTHETIC_CT, hu_host[0, 0], reference, dtype=np.float32)
         export_labels = label
         if output_anatomy:
             # Source paired CT conditions on the full map and selects labels only for delivery.
@@ -1002,14 +1026,22 @@ def _run_from_mask(
                 mx=mx,
             )
             export_labels = np.asarray(selected, dtype=np.int16)
-        write_like(
-            output / _SYNTHETIC_LABEL,
+        facts = _validate_output_arrays(
+            hu_host[0, 0],
+            affine,
             export_labels[0, 0],
-            reference,
-            dtype=reference.data.dtype.type,
+            affine,
+            expected_label_dtype=str(mask_data.dtype),
         )
+        ct_target = output / _SYNTHETIC_CT
+        label_target = output / _SYNTHETIC_LABEL
+        publish({
+            ct_target: lambda staged: write_volume(staged, hu_host[0, 0], affine, dtype=np.float32),
+            label_target: lambda staged: write_volume(
+                staged, export_labels[0, 0], affine, dtype=mask_data.dtype.type
+            ),
+        })
         export_s = time.perf_counter() - export_started
-        facts = validate_output_pair(output / _SYNTHETIC_CT, output / _SYNTHETIC_LABEL)
         elapsed_s = round(time.perf_counter() - started, 4)
         peak_memory_bytes = mx.get_peak_memory()
     except (AssetNotReadyError, MissingDependencyError):
@@ -1122,17 +1154,7 @@ def _run_paired(
         options=options,
         seed=lineage.mask,
     )
-    ct_options = _Options(
-        generation_mode="from_mask",
-        anatomy=(),
-        anatomy_size=(),
-        seed=lineage.ct,
-        num_inference_steps=options.num_inference_steps,
-        mask_generation_num_inference_steps=None,
-        sliding_window_size=options.sliding_window_size,
-        sliding_window_overlap=options.sliding_window_overlap,
-        autoencoder_tp_num_splits=options.autoencoder_tp_num_splits,
-    )
+    ct_options = _from_mask_stage_options(options, lineage.ct)
     conditioning_mask = mask_stage["outputs"]["conditioning_mask"]
     ct_stage = _run_from_mask(
         output=output,
@@ -1162,13 +1184,11 @@ def _run_paired(
         ("generated_mask", mask_stage["details"]["labels"]),
         ("conditioning_mask", mask_stage["details"]["conditioning_labels"]),
     ):
-        cast(dict[str, str], details["output_kind_by_role"])[role] = "label_map"
-        cast(dict[str, list[int]], details["output_shape_by_role"])[role] = cast(
-            list[int], mask_stage["details"]["shape"]
-        )
-        cast(dict[str, str], details["output_dtype_by_role"])[role] = "int16"
-        cast(dict[str, list[dict[str, int | str]]], details["output_labels_by_role"])[role] = (
-            output_label_table(cast(list[int], labels))
+        _set_paired_role_metadata(
+            details,
+            role,
+            shape=cast(list[int], mask_stage["details"]["shape"]),
+            labels=cast(list[int], labels),
         )
     details.update(
         {
@@ -1228,8 +1248,11 @@ def _run_paired_mask_stage(
         )
         mx = import_mlx()
         label_id_map = load_mask_label_id_map(label_dict_path)
+        from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
+
         previous_cache_limit = mx.set_cache_limit(512 << 20)
         mx.reset_peak_memory()
+        vae_weights: dict[str, Array] = {}
         try:
             latent, scale_factor = _sample_owned_mask_latent(
                 mask_weights_dir, mx, controls.anatomy_size, options=options, seed=seed,
@@ -1246,6 +1269,7 @@ def _run_paired_mask_stage(
             )
             del latent
         finally:
+            drop_packed_weights(vae_weights.values())
             mx.set_cache_limit(previous_cache_limit)
         raw_labels = np.asarray(labels[0, 0], dtype=np.int16)
         processed_labels = postprocess_mask(
@@ -1269,10 +1293,14 @@ def _run_paired_mask_stage(
         target_spacing = MASK_SPACING_MM if options.geometry is None else options.geometry.spacing
         if host_labels.shape != target_shape:
             raise InvalidInputError(
-                f"paired mask shape {host_labels.shape} != production {_MASK_SHAPE}"
+                f"paired mask shape {host_labels.shape} != target {target_shape}"
             )
-        _write_geometry_mask(conditioning_path, processed_labels, affine)
-        _write_geometry_mask(mask_path, host_labels, affine)
+        publish({
+            conditioning_path: lambda staged: write_volume(
+                staged, processed_labels, affine, dtype=np.int16
+            ),
+            mask_path: lambda staged: write_volume(staged, host_labels, affine, dtype=np.int16),
+        })
         receipt = validate_write_and_require_maisi_mask(
             qc_path,
             host_labels,
@@ -1285,6 +1313,8 @@ def _run_paired_mask_stage(
         raise
     except _RUNTIME_ERRORS as error:
         raise ModelExecutionError(f"MAISI paired-mask MLX failed: {error}") from error
+    host_unique = np.unique(host_labels).tolist()
+    conditioning_unique = np.unique(processed_labels).tolist()
     return {
         "outputs": {
             "generated_mask": mask_path,
@@ -1292,16 +1322,16 @@ def _run_paired_mask_stage(
             "mask_qc": qc_path,
         },
         "artifacts": {
-            "generated_mask": _label_map_artifact(np.unique(host_labels).tolist()),
-            "conditioning_mask": _label_map_artifact(np.unique(processed_labels).tolist()),
+            "generated_mask": _label_map_artifact(host_unique),
+            "conditioning_mask": _label_map_artifact(conditioning_unique),
             "mask_qc": _report_artifact(),
         },
         "details": {
             "shape": list(target_shape),
             "spacing_mm": list(target_spacing),
             "orientation": list(MASK_ORIENTATION),
-            "labels": np.unique(host_labels).tolist(),
-            "conditioning_labels": np.unique(processed_labels).tolist(),
+            "labels": host_unique,
+            "conditioning_labels": conditioning_unique,
             "resolved_anatomy_size": resolved_anatomy_size,
             "num_inference_steps": options.mask_generation_num_inference_steps or 1000,
             "mask_qc": cast(JsonObject, receipt.to_payload()),
@@ -1542,8 +1572,7 @@ def prepare_maisi_mask(source: Path, destination: Path) -> MaskFacts:
     """
 
     data, affine, facts = _read_maisi_mask(source)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    write_volume(destination, data, affine, dtype=data.dtype.type)
+    publish({destination: lambda staged: write_volume(staged, data, affine, dtype=data.dtype.type)})
     return facts
 
 
@@ -1601,17 +1630,21 @@ def _read_maisi_mask(source: Path) -> tuple[HostArray, Float64Array, MaskFacts]:
     }
 
 
-def validate_output_pair(image_path: Path, label_path: Path) -> PairFacts:
-    """Check the CT/label pair before replacing a valid floating label map with uint8."""
-
-    image_affine, image_shape, image_facts = _load_validated_image(image_path)
-    try:
-        label = read_volume(label_path, role="MAISI label output", dtype=None)
-    except InvalidInputError as exc:
-        raise RuntimeError(str(exc)) from exc
-    if not same_grid(image_shape, image_affine, label.data.shape, label.affine, atol_mm=1e-4):
+def _validate_output_arrays(
+    image_data: HostArray,
+    image_affine: Float64Array,
+    label_data: HostArray,
+    label_affine: Float64Array,
+    *,
+    image_dtype: str | None = None,
+    expected_label_dtype: str | None = None,
+) -> PairFacts:
+    """Validate synthetic CT/label arrays in memory without rewriting output files."""
+    image_facts = _validate_image_arrays(image_data, image_dtype=image_dtype)
+    if not same_grid(
+        image_data.shape, image_affine, label_data.shape, label_affine, atol_mm=1e-4
+    ):
         raise RuntimeError("NV-Generate-CT and label must share shape and NIfTI affine")
-    label_data: HostArray = label.data
     if not np.issubdtype(label_data.dtype, np.integer):
         if not np.issubdtype(label_data.dtype, np.floating):
             raise RuntimeError(f"MAISI label output must be numeric; got {label_data.dtype}")
@@ -1625,15 +1658,30 @@ def validate_output_pair(image_path: Path, label_path: Path) -> PairFacts:
         raise RuntimeError("MAISI label output contains values outside its 132-class vocabulary")
     if not any(value != 0 for value in labels):
         raise RuntimeError("MAISI label output contains no labeled voxels")
-    if np.issubdtype(label_data.dtype, np.floating):
-        label_data = label_data.astype(np.uint8)
-        write_like(label_path, label_data, label, dtype=np.uint8)
     return {
         "shape": image_facts["shape"],
         "image_dtype": image_facts["dtype"],
-        "label_dtype": str(label_data.dtype),
+        "label_dtype": expected_label_dtype or str(label_data.dtype),
         "labels": sorted(labels),
     }
+
+
+def validate_output_pair(image_path: Path, label_path: Path) -> PairFacts:
+    """Validate an exported CT/label NIfTI pair without mutating files on disk."""
+    image_affine, image_shape, image_facts = _load_validated_image(image_path)
+    try:
+        label = read_volume(label_path, role="MAISI label output", dtype=None)
+    except InvalidInputError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if not same_grid(image_shape, image_affine, label.data.shape, label.affine, atol_mm=1e-4):
+        raise RuntimeError("NV-Generate-CT and label must share shape and NIfTI affine")
+    return _validate_output_arrays(
+        np.empty(image_shape, dtype=np.float32),
+        image_affine,
+        label.data,
+        label.affine,
+        image_dtype=image_facts["dtype"],
+    )
 
 
 def output_label_table(values: Sequence[int]) -> list[dict[str, int | str]]:
@@ -1660,6 +1708,23 @@ def _report_artifact() -> Artifact:
     return artifact(kind="report", coordinate_space="not_applicable")
 
 
+def _validate_image_arrays(
+    image_data: HostArray, *, image_dtype: str | None = None
+) -> ImageFacts:
+    """Validate synthetic CT voxel range and finiteness."""
+    numeric_image = cast(NumericArray, image_data)
+    if not np.isfinite(image_data).all():
+        raise RuntimeError("NV-Generate CT contains NaN or infinite voxels")
+    if image_data.size == 0 or float(numeric_image.min()) == float(numeric_image.max()):
+        raise RuntimeError("NV-Generate CT is empty or constant-valued")
+    if int(np.count_nonzero(numeric_image > -1000.0)) == 0:
+        raise RuntimeError("NV-Generate-CT contains no non-air voxels")
+    return {
+        "shape": [int(image_data.shape[0]), int(image_data.shape[1]), int(image_data.shape[2])],
+        "dtype": image_dtype or str(image_data.dtype),
+    }
+
+
 def _load_validated_image(
     image_path: Path,
 ) -> tuple[Float64Array, tuple[int, ...], ImageFacts]:
@@ -1670,34 +1735,7 @@ def _load_validated_image(
         image = read_volume(image_path, role="NV-Generate CT", dtype=None)
     except InvalidInputError as exc:
         raise RuntimeError(str(exc)) from exc
-    image_data = image.data
-    numeric_image = cast(NumericArray, image_data)
-    if not np.isfinite(image_data).all():
-        raise RuntimeError("NV-Generate CT contains NaN or infinite voxels")
-    if image_data.size == 0 or float(numeric_image.min()) == float(numeric_image.max()):
-        raise RuntimeError("NV-Generate CT is empty or constant-valued")
-    if int(np.count_nonzero(numeric_image > -1000.0)) == 0:
-        raise RuntimeError("NV-Generate-CT contains no non-air voxels")
-    return (
-        image.affine,
-        image_data.shape,
-        {
-            "shape": [int(image_data.shape[0]), int(image_data.shape[1]), int(image_data.shape[2])],
-            "dtype": str(image_data.dtype),
-        },
-    )
-
-
-def load_mask_ncdhw(path: Path) -> tuple[HostArray, tuple[float, float, float], HostArray]:
-    """Load a NIfTI-1 label map as int16 ``(1, 1, X, Y, Z)`` without resampling.
-
-    Preserve the stored voxel-axis order. Return spacings in millimeters in that
-    order and the float64 millimeter affine alongside the labels. This helper
-    checks rank and spacing length; it casts label values without checking their meaning.
-    """
-    volume = read_volume(path, role="MAISI mask", dtype=None)
-    label = np.asarray(volume.data, dtype=np.int16)[None, None, ...]
-    return label, volume.zooms, volume.affine
+    return image.affine, image.data.shape, _validate_image_arrays(image.data)
 
 
 def _load_ct_network(
@@ -1831,25 +1869,25 @@ def require_weights_dir(
             hint=hint,
         )
     specs = catalog["networks"]
+    file = network_file(directory)
+    if not file.is_file():
+        raise AssetNotReadyError(
+            f"{label} are missing {file}",
+            reason=f"missing {file.as_posix()}",
+            hint=hint,
+        )
+    try:
+        with safe_open(file, framework="np") as tensors:
+            names = set(tensors.keys())
+    except (OSError, ValueError, SafetensorError) as exc:
+        raise AssetNotReadyError(
+            f"{label} file {file} is not a readable tensor archive: {exc}",
+            reason=f"unreadable {file.as_posix()}",
+            hint=hint,
+        ) from exc
     for network in networks:
-        file = network_file(directory)
-        if not file.is_file():
-            raise AssetNotReadyError(
-                f"{label} are missing {file}",
-                reason=f"missing {file.as_posix()}",
-                hint=hint,
-            )
-        try:
-            with safe_open(file, framework="np") as tensors:
-                prefix = network + "."
-                names = tensors.keys()
-                present = {key.removeprefix(prefix) for key in names if key.startswith(prefix)}
-        except (OSError, ValueError, SafetensorError) as exc:
-            raise AssetNotReadyError(
-                f"{label} file {file} is not a readable tensor archive: {exc}",
-                reason=f"unreadable {file.as_posix()}",
-                hint=hint,
-            ) from exc
+        prefix = network + "."
+        present = {key.removeprefix(prefix) for key in names if key.startswith(prefix)}
         expected = {str(item["name"]) for item in specs[network]["tensors"]}
         if network == "unet":
             expected.add("scale_factor")
@@ -1905,7 +1943,9 @@ def _with_mask_geometry(
             (shape[0], shape[1], shape[2]), (spacing[0], spacing[1], spacing[2])
         )
         validate_maisi_geometry(geometry.shape, geometry.spacing)
-        if geometry.shape[0] * geometry.spacing[0] < 256:
+        if geometry.shape[0] * geometry.spacing[0] < 256 or (
+            geometry.shape[1] * geometry.spacing[1] < 256
+        ):
             raise ValueError("CT output field of view in X/Y must be at least 256 mm")
         require_supported_production_shape(geometry.shape)
     except ValueError as error:
@@ -1913,9 +1953,36 @@ def _with_mask_geometry(
     return replace(options, body_regions=tuple(body_regions), geometry=geometry)
 
 
+def _from_mask_stage_options(options: _Options, seed: int) -> _Options:
+    """Build single-stage CT options reusing decoding and step settings."""
+    return _Options(
+        generation_mode="from_mask",
+        anatomy=(),
+        anatomy_size=(),
+        seed=seed,
+        num_inference_steps=options.num_inference_steps,
+        mask_generation_num_inference_steps=None,
+        sliding_window_size=options.sliding_window_size,
+        sliding_window_overlap=options.sliding_window_overlap,
+        autoencoder_tp_num_splits=options.autoencoder_tp_num_splits,
+    )
+
+
+def _set_paired_role_metadata(
+    details: JsonObject, role: str, *, shape: list[int], labels: list[int]
+) -> None:
+    """Record label-map role metadata into a paired CT details dictionary."""
+    cast(dict[str, str], details["output_kind_by_role"])[role] = "label_map"
+    cast(dict[str, list[int]], details["output_shape_by_role"])[role] = shape
+    cast(dict[str, str], details["output_dtype_by_role"])[role] = "int16"
+    cast(dict[str, list[dict[str, int | str]]], details["output_labels_by_role"])[role] = (
+        output_label_table(labels)
+    )
+
+
 def _write_geometry_mask(path: Path, labels: HostArray, affine: Float64Array) -> None:
-    """Write categorical mask values with the supplied affine."""
-    write_volume(path, labels, affine, dtype=np.int16)
+    """Write categorical mask values atomically with the supplied affine."""
+    publish({path: lambda staged: write_volume(staged, labels, affine, dtype=np.int16)})
 
 
 def _run_archive_paired(
@@ -1926,7 +1993,8 @@ def _run_archive_paired(
     options: _Options,
 ) -> RunResult[str]:
     """Select and resample an archive mask, then execute the same learned MLX CT action."""
-
+    started_at = datetime.now(UTC)
+    started = time.perf_counter()
     geometry = options.geometry or MaskGeometry(_MASK_SHAPE, MASK_SPACING_MM)
     lineage = derive_seed_lineage(options.seed)
     try:
@@ -1942,7 +2010,6 @@ def _run_archive_paired(
         raise InvalidInputError(f"MAISI archive mask selection failed: {error}") from error
     labels = augment_archive_mask(labels, seed=lineage.mask)
     stage = output.joinpath(*_MASK_STAGE_DIR)
-    stage.mkdir(parents=True, exist_ok=True)
     conditioning = stage / _CONDITIONING_MASK
     _write_geometry_mask(conditioning, labels, affine)
     qc = stage / _MASK_QC
@@ -1953,15 +2020,24 @@ def _run_archive_paired(
         orientation=MASK_ORIENTATION,
         anatomy=options.anatomy,
     )
+    ct_options = _from_mask_stage_options(options, lineage.ct)
     ct = _run_from_mask(
         output=output,
         weights_dir=weights_dir,
         mask_path=conditioning,
-        options=options,
+        options=ct_options,
         seed=lineage.ct,
         output_anatomy=options.anatomy,
+        mask_from_model=True,
     )
+    unique_labels = np.unique(labels).tolist()
     details: JsonObject = dict(ct["details"])
+    _set_paired_role_metadata(
+        details,
+        "conditioning_mask",
+        shape=[int(dim) for dim in labels.shape],
+        labels=unique_labels,
+    )
     details.update(
         {
             "generation_mode": "paired",
@@ -1976,13 +2052,21 @@ def _run_archive_paired(
                 "database": database.as_posix(),
                 "mask_qc": cast(JsonObject, receipt.to_payload()),
             },
+            "started_at": started_at.isoformat(timespec="seconds"),
+            "elapsed_s": round(time.perf_counter() - started, 4),
         }
     )
-    outputs = {**ct["outputs"], "conditioning_mask": conditioning, "stage_mask_qc": qc}
+    outputs = {
+        **ct["outputs"],
+        "conditioning_mask_qc": ct["outputs"]["mask_qc"],
+        "conditioning_mask": conditioning,
+        "mask_qc": ct["outputs"]["mask_qc"],
+    }
     artifacts = {
         **ct["artifacts"],
-        "conditioning_mask": _label_map_artifact(np.unique(labels).tolist()),
-        "stage_mask_qc": _report_artifact(),
+        "conditioning_mask_qc": _report_artifact(),
+        "conditioning_mask": _label_map_artifact(unique_labels),
+        "mask_qc": _report_artifact(),
     }
     return {"outputs": _posix(outputs), "artifacts": artifacts, "details": details}
 

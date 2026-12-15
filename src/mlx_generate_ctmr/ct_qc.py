@@ -19,6 +19,7 @@ from typing import cast
 
 import numpy as np
 from medmlx_core.errors import ModelExecutionError
+from medmlx_core.files import publish
 from medmlx_core.outputs import artifact
 from medmlx_core.volumes import read_volume
 
@@ -193,7 +194,7 @@ def adjudicate_ct_intensity(
             if median is None
             else (
                 CtQcVerdict.REJECT
-                if median < region.low or median > region.high
+                if not (region.low <= median <= region.high)
                 else CtQcVerdict.ACCEPT
             )
         )
@@ -204,6 +205,11 @@ def adjudicate_ct_intensity(
         else CtQcVerdict.ACCEPT
     )
     return CtIntensityDecision(verdict, tuple(decisions), statistics)
+
+
+def _publish_json_text(path: Path, text: str) -> None:
+    """Write a JSON receipt atomically."""
+    publish({path: lambda staged: staged.write_text(text, encoding="utf-8")})
 
 
 def attempt_directory(output: Path, index: int) -> Path:
@@ -259,7 +265,7 @@ def generate_with_ct_qc(
         payload = decision.to_payload()
         payload.update({"attempt": index + 1, "seed": attempt_seed})
         receipt = directory / "ct_intensity_qc.json"
-        receipt.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _publish_json_text(receipt, json.dumps(payload, indent=2, allow_nan=False) + "\n")
         attempts.append(payload)
         if decision.verdict is CtQcVerdict.ACCEPT:
             result["details"]["generation_seed"] = attempt_seed

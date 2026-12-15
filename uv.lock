@@ -199,13 +199,17 @@ wheels = [
 [[package]]
 name = "medmlx-core"
 version = "0.3.7"
-source = { git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3#b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mlx" },
     { name = "numpy" },
     { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/df/6a/a03ca2efe5fb6ee30f69a4fbc0d48ba4451e98be826155cc61341217fef7/medmlx_core-0.3.7.tar.gz", hash = "sha256:4abfd7d630e7ac1181c9bb83faa854ce5b9447b690c774dd9f359eed822f8ae3", size = 179725, upload-time = "2026-12-15T03:25:04.189Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/13/ed/5a1ea59a24e2ce883cd043a1b0f55406d79f524c34e73ac653be2b8628b4/medmlx_core-0.3.7-py3-none-any.whl", hash = "sha256:80a3752046c70bb2093f7325d580d45d65c6ff49d571d508aa69c8e14d24119e", size = 207628, upload-time = "2026-12-15T03:25:03.161Z" },
 ]
 
 [package.optional-dependencies]
@@ -258,7 +262,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "medmlx-core", extras = ["nifti"], git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3" },
+    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.7,<0.4" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.5" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "numpy", specifier = ">=2.0,<3" },

@@ -33,7 +33,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
+    from medmlx_core.typing import MetalKernel, MlxRuntime
 
     from mlx_generate_ctmr._types import Array
 
@@ -41,16 +41,21 @@ import math
 import weakref
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from functools import lru_cache
 
 from medmlx_core import ops
 from medmlx_core.flash_attention import flash_attention, flash_eligible
 from medmlx_core.group_norm import (
+    GROUP_NORM_CHUNK,
+    GROUP_NORM_THREADS,
     group_norm_affine,
+    group_norm_affine_from_partials,
     native_group_norm,
     native_group_norm_eligible,
 )
 from medmlx_core.nax_conv import nax_available as _core_nax_available
 from medmlx_core.nax_conv import nax_conv3d as _core_nax_conv3d
+from medmlx_core.nax_conv import nax_group_norm_conv3d as _core_nax_group_norm_conv3d
 from medmlx_core.nax_conv import nax_single_slab as _core_nax_single_slab
 from medmlx_core.nax_conv import pack_upsample_weight as _core_pack_upsample_weight
 from medmlx_core.nax_conv import pack_weight as _core_pack_weight
@@ -137,7 +142,13 @@ def _pack(weight: Array, *, upsample: bool, mx: MlxRuntime) -> Array:
         if upsample
         else _core_pack_weight(weight, mx, layout="ncdhw")
     )
-    _packed[key] = (weakref.ref(weight, lambda _: _packed.pop(key, None)), packed)
+
+    def _evict(ref: weakref.ref[Array]) -> None:
+        current = _packed.get(key)
+        if current is not None and current[0] is ref:
+            _packed.pop(key, None)
+
+    _packed[key] = (weakref.ref(weight, _evict), packed)
     return packed
 
 
@@ -268,25 +279,34 @@ def norm_conv3d_ncdhw(
     normalization, SiLU and upsampling happen while packing/indexing the input
     and bias and residual are added to the FP32 accumulator.
     """
-    if _use_nax(array, weight, mx) and (
-        norm is None or native_group_norm_eligible(array, num_groups)
-    ):
-        affine = (
-            None
-            if norm is None
-            else group_norm_affine(array, norm[0], norm[1], groups=num_groups, eps=eps, mx=mx)
-        )
-        return _core_nax_conv3d(
-            array,
-            _pack(weight, upsample=upsample, mx=mx),
-            bias,
-            layout="ncdhw",
-            affine=affine,
-            silu=apply_silu,
-            upsample=upsample,
-            residual=residual,
-            mx=mx,
-        )
+    if _use_nax(array, weight, mx):
+        if norm is not None and native_group_norm_eligible(array, num_groups):
+            return _core_nax_group_norm_conv3d(
+                array,
+                norm[0],
+                norm[1],
+                _pack(weight, upsample=upsample, mx=mx),
+                bias,
+                groups=num_groups,
+                eps=eps,
+                layout="ncdhw",
+                activation="silu" if apply_silu else "none",
+                upsample=upsample,
+                residual=residual,
+                mx=mx,
+            )
+        if norm is None:
+            return _core_nax_conv3d(
+                array,
+                _pack(weight, upsample=upsample, mx=mx),
+                bias,
+                layout="ncdhw",
+                affine=None,
+                silu=apply_silu,
+                upsample=upsample,
+                residual=residual,
+                mx=mx,
+            )
     hidden = array
     if norm is not None:
         hidden = group_norm_ncdhw(
@@ -406,11 +426,14 @@ def vae_resblock_ncdhw(
     # At the released CT resolution a single 64-channel feature map exceeds
     # 2 GiB. The 64/128-channel NAX convolutions use unsplit tap reductions.
     shape = state[0].shape
+    hidden_probe = state[0] if shape[1] == 64 else state[0][:, :64]
     if (
         shape[0] == 1 and shape[1] in (64, 128) and conv1[0].shape[0] == 64
         and conv2[0].shape == (64, 64, 3, 3, 3) and num_groups == 32
         and math.prod(shape[2:]) * 64 * 4 >= _VAE_SLAB_THRESHOLD
         and shape[3] * shape[4] % 4 == 0 and _use_nax(state[0], conv1[0], mx)
+        and native_group_norm_eligible(state[0], num_groups)
+        and native_group_norm_eligible(hidden_probe, num_groups)
     ):
         return _slabbed_vae_resblock(
             state, conv1, conv2, norm1, norm2, shortcut, num_groups=num_groups, eps=eps, mx=mx
@@ -438,6 +461,49 @@ def vae_resblock_ncdhw(
     return output
 
 
+_SLAB_PARTIAL = r"""
+const uint GROUP_SIZE = dims[0], CHUNKS = dims[1], CHANNEL_ELEMS = dims[2];
+const uint ANCHOR_STRIDE = dims[3];
+const uint chunk = threadgroup_position_in_grid.x;
+const uint c = threadgroup_position_in_grid.y;
+const uint tid = thread_position_in_threadgroup.x;
+const uint g = c / GROUP_SIZE;
+const float shift = float(anchor[ulong(g * GROUP_SIZE) * ANCHOR_STRIDE]);
+const ulong base = ulong(c) * CHANNEL_ELEMS + chunk * CHUNK;
+float s = 0.0f, ss = 0.0f;
+for (uint i = tid * 4; i < CHUNK; i += TG * 4) {
+  const float4 v = float4(*reinterpret_cast<const device vec<float, 4>*>(slab + base + i)) - shift;
+  s += v.x + v.y + v.z + v.w;
+  ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
+}
+threadgroup float reduced[2][TG / 32];
+s = simd_sum(s);
+ss = simd_sum(ss);
+if (thread_index_in_simdgroup == 0) {
+  reduced[0][simdgroup_index_in_threadgroup] = s;
+  reduced[1][simdgroup_index_in_threadgroup] = ss;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid == 0) {
+  float a = 0.0f, b = 0.0f;
+  for (uint i = 0; i < TG / 32; i++) { a += reduced[0][i]; b += reduced[1][i]; }
+  partials[(c * CHUNKS + chunk) * 2] = a;
+  partials[(c * CHUNKS + chunk) * 2 + 1] = b;
+}
+"""
+
+
+@lru_cache(maxsize=4)
+def _slab_partial_kernel(mx: MlxRuntime) -> MetalKernel:
+    """Compile the chunked partial-reduction kernel matching ``medmlx_core.group_norm``."""
+    return mx.fast.metal_kernel(
+        name="ctmr_vae_slab_group_partial",
+        input_names=["slab", "anchor", "dims"],
+        output_names=["partials"],
+        source=_SLAB_PARTIAL,
+    )
+
+
 def _slabbed_vae_resblock(
     state: list[Array],
     conv1: tuple[Array, Array],
@@ -457,11 +523,18 @@ def _slabbed_vae_resblock(
     with the input and the hidden feature map.
     """
     source = state.pop()
-    depth = source.shape[2]
+    _, _, depth, height, width = (int(dim) for dim in source.shape)
     spans = [(start, min(start + 8, depth)) for start in range(0, depth, 8)]
     affine = group_norm_affine(source, *norm1, groups=num_groups, eps=eps, mx=mx)
     packed = _pack(conv1[0], upsample=False, mx=mx)
+    channels = conv1[0].shape[0]
+    group_size = channels // num_groups
+    plane_elems = height * width
+    chunk_aligned_slabs = plane_elems % GROUP_NORM_CHUNK == 0
+    partial_kernel = _slab_partial_kernel(mx) if chunk_aligned_slabs else None
     pending: deque[Array] = deque()
+    slab_partials: list[Array] = []
+    anchor_stride = (spans[0][1] - spans[0][0]) * plane_elems
     for start, stop in spans:
         left, right = max(0, start - 1), min(depth, stop + 1)
         window = _core_nax_conv3d(
@@ -476,25 +549,57 @@ def _slabbed_vae_resblock(
         slab = mx.contiguous(window[:, :, start - left : stop - left])
         mx.eval(slab)
         pending.append(slab)
+        if partial_kernel is not None:
+            channel_elems = (stop - start) * plane_elems
+            chunks = channel_elems // GROUP_NORM_CHUNK
+            dims = mx.array(
+                [group_size, chunks, channel_elems, anchor_stride], dtype=mx.uint32
+            )
+            part = partial_kernel(
+                inputs=[slab, pending[0], dims],
+                template=[("CHUNK", GROUP_NORM_CHUNK), ("TG", GROUP_NORM_THREADS)],
+                grid=(GROUP_NORM_THREADS * chunks, channels, 1),
+                threadgroup=(GROUP_NORM_THREADS, 1, 1),
+                output_shapes=[(num_groups, group_size, chunks, 2)],
+                output_dtypes=[mx.float32],
+            )[0]
+            mx.eval(part)
+            slab_partials.append(part)
         del window, slab
 
-    # Each group is independent. Assemble complete spatial volumes for a few
-    # groups at a time to preserve the native reduction order inside every group.
-    channels = conv1[0].shape[0]
-    group_size = channels // num_groups
-    channel_step = group_size * max(1, 16 // group_size)
-    affines: list[Array] = []
-    for start in range(0, channels, channel_step):
-        stop = min(start + channel_step, channels)
-        group = mx.concatenate([part[:, start:stop] for part in pending], axis=2)
-        factors = group_norm_affine(
-            group, norm2[0][start:stop], norm2[1][start:stop],
-            groups=(stop - start) // group_size, eps=eps, mx=mx,
+    if chunk_aligned_slabs:
+        partials = mx.reshape(mx.concatenate(slab_partials, axis=2), (-1,))
+        affine = group_norm_affine_from_partials(
+            pending[0],
+            partials,
+            norm2[0],
+            norm2[1],
+            batch=1,
+            groups=num_groups,
+            channels=channels,
+            size=group_size * depth * plane_elems,
+            anchor_channel_stride=anchor_stride,
+            eps=eps,
+            mx=mx,
         )
-        mx.eval(factors)
-        affines.append(factors)
-        del group
-    affine = mx.concatenate(affines)
+        mx.eval(affine)
+        del slab_partials, partials
+    else:
+        # Unaligned small spatial planes (e.g. unit-test grids) cannot split chunks cleanly
+        # at depth boundaries; assemble a few groups at a time to match native order.
+        channel_step = group_size * max(1, 16 // group_size)
+        affines: list[Array] = []
+        for start in range(0, channels, channel_step):
+            stop = min(start + channel_step, channels)
+            group = mx.concatenate([part[:, start:stop] for part in pending], axis=2)
+            factors = group_norm_affine(
+                group, norm2[0][start:stop], norm2[1][start:stop],
+                groups=(stop - start) // group_size, eps=eps, mx=mx,
+            )
+            mx.eval(factors)
+            affines.append(factors)
+            del group
+        affine = mx.concatenate(affines)
     packed = _pack(conv2[0], upsample=False, mx=mx)
     previous_edge: Array | None = None
     finished: list[Array] = []

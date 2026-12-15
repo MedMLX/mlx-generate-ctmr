@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import pytest
@@ -238,7 +238,155 @@ def test_ct_label_pair_uses_absolute_millimeter_tolerance(tmp_path: Path) -> Non
     write_volume(image, ct, affine, dtype=np.int16)
     write_volume(mask, labels, affine, dtype=np.uint8)
     assert medmlx.validate_output_pair(image, mask)["labels"] == [1]
+    float_mask = tmp_path / "float_labels.nii"
+    write_volume(float_mask, labels.astype(np.float32), affine, dtype=np.float32)
+    before_bytes = float_mask.read_bytes()
+    facts = medmlx.validate_output_pair(image, float_mask)
+    assert facts["labels"] == [1] and facts["label_dtype"] == "float32"
+    assert float_mask.read_bytes() == before_bytes
     affine[0, 3] += 0.004
     write_volume(mask, labels, affine, dtype=np.uint8)
     with pytest.raises(RuntimeError, match="affine"):
         medmlx.validate_output_pair(image, mask)
+
+
+def test_narrow_y_fov_rejected_and_single_axis_exceeding_roi_tiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paired CT checks Y FOV >= 256 mm and decode tiles when any single axis exceeds roi."""
+    from mlx_generate_ctmr import decode
+
+    def _noop_geom(_shape: object, _spacing: object) -> None:
+        return None
+
+    monkeypatch.setattr(medmlx, "validate_maisi_geometry", _noop_geom)
+    with pytest.raises(InvalidInputError, match="256 mm"):
+        medmlx.run(
+            model="mlx-generate-ctmr-ct",
+            output_dir=tmp_path / "out",
+            anatomy=["liver"],
+            output_size=(256, 128, 256),
+            spacing_mm=(1.5, 1.5, 1.5),
+            mask_database_path=tmp_path / "db.json",
+            mask_directory=tmp_path,
+        )
+
+    called = False
+
+    def spy_sliding(*_args: object, **_kwargs: object) -> object:
+        nonlocal called
+        called = True
+        return np.zeros((1, 1, 8, 8, 20), dtype=np.float32)
+
+    monkeypatch.setattr(decode, "sliding_window_ncdhw", spy_sliding)
+    from medmlx_core.runtime import import_mlx
+
+    mx = import_mlx()
+    # Product (2*2*5=20) <= roi product (4*4*4=64), yet Z=5 exceeds roi[2]=4.
+    decode.sliding_window_decode_ncdhw(
+        mx.zeros((1, 4, 2, 2, 5), dtype=mx.float32),
+        {},
+        constructor=medmlx.PRODUCTION_VAE_CONSTRUCTOR,
+        mx=mx,
+        roi=(4, 4, 4),
+    )
+    assert called
+
+
+def test_run_archive_paired_uses_from_mask_options_and_consistent_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive paired uses from_mask options, avoids double fill, and preserves metadata keys."""
+    from medmlx_core.volumes import Volume
+
+    from mlx_generate_ctmr.mask_archive import MaskCandidate, MaskGeometry
+
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir()
+    db_path = tmp_path / "db.json"
+    db_path.write_text("[]", encoding="utf-8")
+    candidate_path = tmp_path / "cand.nii.gz"
+    labels = np.full((16, 16, 16), 200, dtype=np.int16)
+    labels[10:14, 4:8, 4:8] = 1
+    write_volume(candidate_path, labels, np.diag((1.5, 1.5, 1.5, 1.0)), dtype=np.int16)
+    candidate = MaskCandidate(
+        path=candidate_path,
+        geometry=MaskGeometry((16, 16, 16), (1.5, 1.5, 1.5)),
+        labels=frozenset({1, 200}),
+        region_extent=None,
+    )
+
+    def fake_require_weights(_path: object, **_kwargs: object) -> Path:
+        return weights_dir
+
+    def fake_load_archive(_db: Path, _dir: Path) -> tuple[MaskCandidate, ...]:
+        return (candidate,)
+
+    def fake_select_archive(
+        _candidates: object, **_kwargs: object
+    ) -> tuple[MaskCandidate, HostArray, np.ndarray[tuple[int, ...], np.dtype[np.float64]]]:
+        return candidate, labels, np.diag((1.5, 1.5, 1.5, 1.0))
+
+    def fake_augment(arr: Volume[np.int16] | HostArray, *, seed: int) -> HostArray:
+        del seed
+        return cast(HostArray, arr)
+
+    monkeypatch.setattr(maisi, "MAISI_VALID_XY", frozenset({*maisi.MAISI_VALID_XY, 16}))
+    monkeypatch.setattr(maisi, "MAISI_VALID_Z", frozenset({*maisi.MAISI_VALID_Z, 16}))
+    monkeypatch.setattr(
+        from_mask,
+        "SUPPORTED_PRODUCTION_SHAPES",
+        (*from_mask.SUPPORTED_PRODUCTION_SHAPES, (16, 16, 16)),
+    )
+    monkeypatch.setattr(medmlx, "require_weights_dir", fake_require_weights)
+    monkeypatch.setattr(medmlx, "load_mask_archive", fake_load_archive)
+    monkeypatch.setattr(medmlx, "select_archive_mask", fake_select_archive)
+    monkeypatch.setattr(medmlx, "augment_archive_mask", fake_augment)
+    captured: dict[str, object] = {}
+
+    def fake_from_mask(**kwargs: object) -> dict[str, object]:
+        captured.update(kwargs)
+        out = cast(Path, kwargs["output"])
+        return {
+            "outputs": {
+                "image": out / "synthetic_ct.nii.gz",
+                "target_mask": out / "synthetic_ct_labels.nii.gz",
+                "prepared_mask": out / "input_mask_ras.nii.gz",
+                "mask_qc": out / "mask_qc.json",
+            },
+            "artifacts": {
+                "image": {"kind": "synthetic_image"},
+                "target_mask": {"kind": "label_map"},
+                "prepared_mask": {"kind": "label_map"},
+                "mask_qc": {"kind": "report"},
+            },
+            "details": {
+                "output_kind_by_role": {"image": "synthetic_image", "target_mask": "label_map"},
+                "output_shape_by_role": {"image": [16, 16, 16], "target_mask": [16, 16, 16]},
+                "output_dtype_by_role": {"image": "float32", "target_mask": "int16"},
+                "output_labels_by_role": {"target_mask": []},
+            },
+        }
+
+    monkeypatch.setattr(medmlx, "_run_from_mask", fake_from_mask)
+    result = medmlx.run(
+        model="mlx-generate-ctmr-ct",
+        output_dir=tmp_path / "run_out",
+        weights_path=weights_dir,
+        anatomy=["liver"],
+        num_inference_steps=2,
+        mask_database_path=db_path,
+        mask_directory=tmp_path,
+        ct_intensity_qc=False,
+        seed=5,
+    )
+    class _ModeOption(Protocol):
+        generation_mode: str
+
+    assert captured["mask_from_model"] is True
+    assert cast(_ModeOption, captured["options"]).generation_mode == "from_mask"
+    assert "conditioning_mask_qc" in result["outputs"]
+    assert "stage_mask_qc" not in result["outputs"]
+    details = cast(dict[str, object], result["details"])
+    assert "conditioning_mask" in cast(dict[str, object], details["output_kind_by_role"])
+    assert "started_at" in details and "elapsed_s" in details

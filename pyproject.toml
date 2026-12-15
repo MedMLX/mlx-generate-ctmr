@@ -92,15 +92,11 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-extend-select = ["TID251", "TID252"]
+extend-select = ["TID251", "TID252", "ANN401"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
-[tool.ruff.lint.per-file-ignores]
-"src/mlx_generate_ctmr/decode.py" = ["RUF046"]
-"src/mlx_generate_ctmr/vae.py" = ["RUF002"]
-
 [tool.pyright]
-include = ["src", "tests", "typings"]
+include = ["src", "tests", "scripts", "typings"]
 extraPaths = ["src"]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
@@ -118,9 +114,6 @@ ban-relative-imports = "all"
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", ]
-
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3", subdirectory = "packages/core" }
 
 [tool.hatch.build.targets.sdist]
 only-include = [

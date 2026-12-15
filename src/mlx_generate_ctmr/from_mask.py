@@ -215,30 +215,37 @@ def sample_ct_latent_ncdhw(
     rflow_started = time.perf_counter()
     # The label map and ControlNet weights are fixed throughout this generation.
     # Materialize the embedding once so its convolution intermediates can be freed.
-    conditioning_embedding = encode_controlnet_condition_ncdhw(
-        cond, controlnet_weights, constructor=controlnet_constructor, mx=mx
-    )
-    mx.eval(conditioning_embedding)
+    from mlx_generate_ctmr.precision import unet_arithmetic
 
-    velocity = _ct_velocity(
-        cond,
-        conditioning_embedding,
-        class_labels,
-        spacing,
-        unet_weights=unet_weights,
-        controlnet_weights=controlnet_weights,
-        unet_constructor=unet_constructor,
-        controlnet_constructor=controlnet_constructor,
-        mx=mx,
-    )
-    final = sample_rflow(hidden, velocity, timesteps, mx=mx, guidance_scale=0.0)
-    mx.eval(final)
-    # Decoding needs only the latent. Free the float32 condition (8 x the label
-    # grid) and the packed UNet/ControlNet convolution weights (about 1 GB for
-    # the production networks) so the decoder's full-resolution windows do not
-    # add to them; a later generation packs the weights again.
-    del cond, conditioning_embedding, label_mx, velocity
-    fast_fp32.drop_packed_weights([*unet_weights.values(), *controlnet_weights.values()])
+    try:
+        if unet_arithmetic() is fast_fp32:
+            fast_fp32.prepare_unet_weights(unet_weights, mx)
+            fast_fp32.prepare_unet_weights(controlnet_weights, mx)
+        conditioning_embedding = encode_controlnet_condition_ncdhw(
+            cond, controlnet_weights, constructor=controlnet_constructor, mx=mx
+        )
+        mx.eval(conditioning_embedding)
+
+        velocity = _ct_velocity(
+            cond,
+            conditioning_embedding,
+            class_labels,
+            spacing,
+            unet_weights=unet_weights,
+            controlnet_weights=controlnet_weights,
+            unet_constructor=unet_constructor,
+            controlnet_constructor=controlnet_constructor,
+            mx=mx,
+        )
+        final = sample_rflow(hidden, velocity, timesteps, mx=mx, guidance_scale=0.0)
+        mx.eval(final)
+        # Decoding needs only the latent. Free the float32 condition (8 x the label
+        # grid) and the packed UNet/ControlNet convolution weights (about 1 GB for
+        # the production networks) so the decoder's full-resolution windows do not
+        # add to them; a later generation packs the weights again.
+        del cond, conditioning_embedding, label_mx, velocity
+    finally:
+        fast_fp32.drop_packed_weights([*unet_weights.values(), *controlnet_weights.values()])
     rflow_s = time.perf_counter() - rflow_started
     out_affine = IDENTITY_AFFINE.copy() if affine is None else np.asarray(affine, dtype=np.float64)
     if out_affine.shape != (4, 4):
@@ -278,7 +285,11 @@ def decode_ct_latent_ncdhw(
     hu_s = time.perf_counter() - hu_started
     spatial = tuple(int(dim) for dim in decoded.shape[2:])
     roi_image = tuple(int(axis) * Z_SCALE for axis in roi)
-    seam = SEAM_NOT_APPLICABLE if _prod(spatial) <= _prod(roi_image) else "tiled"
+    seam = (
+        SEAM_NOT_APPLICABLE
+        if all(size <= bound for size, bound in zip(spatial, roi_image, strict=True))
+        else "tiled"
+    )
     return FromMaskArrays(
         latent=sampled.latent,
         decoded=decoded,
@@ -338,15 +349,27 @@ def _ct_velocity(
 
     # source-fp32 validates timesteps with .item(), which cannot run inside mx.compile,
     # and multi-slab NAX convs call mx.eval across depth chunks.
-    can_compile = unet_arithmetic() is fast_fp32 and fast_fp32.unet_fits_single_slab(
-        batch=int(conditioning_embedding.shape[0]),
-        spatial=(
-            int(conditioning_embedding.shape[2]),
-            int(conditioning_embedding.shape[3]),
-            int(conditioning_embedding.shape[4]),
-        ),
-        in_channels=int(unet_constructor["in_channels"]),
-        channels=int_sequence(unet_constructor["num_channels"], name="num_channels"),
+    latent_spatial = (
+        int(conditioning_embedding.shape[2]),
+        int(conditioning_embedding.shape[3]),
+        int(conditioning_embedding.shape[4]),
+    )
+    batch = int(conditioning_embedding.shape[0])
+    can_compile = (
+        unet_arithmetic() is fast_fp32
+        and fast_fp32.unet_fits_single_slab(
+            batch=batch,
+            spatial=latent_spatial,
+            in_channels=int(unet_constructor["in_channels"]),
+            channels=int_sequence(unet_constructor["num_channels"], name="num_channels"),
+        )
+        and fast_fp32.unet_fits_single_slab(
+            batch=batch,
+            spatial=latent_spatial,
+            in_channels=int(controlnet_constructor["in_channels"]),
+            channels=int_sequence(controlnet_constructor["num_channels"], name="num_channels"),
+            has_decoder=False,
+        )
     )
     compiled_step = mx.compile(_step) if can_compile else _step
 
@@ -388,10 +411,9 @@ def _require_label(label: HostArray) -> HostArray:
         )
     if 200 not in unique:
         raise ValueError("MAISI mask is missing body-envelope label 200; add it before generation")
-    if any(int(size) % Z_SCALE != 0 for size in host.shape[2:]):
-        spatial = tuple(int(size) for size in host.shape[2:])
-        if any(size % Z_SCALE != 0 for size in spatial):
-            raise ValueError(f"label spatial {spatial} must be multiples of {Z_SCALE}")
+    spatial = tuple(int(size) for size in host.shape[2:])
+    if any(size % Z_SCALE != 0 for size in spatial):
+        raise ValueError(f"label spatial {spatial} must be multiples of {Z_SCALE}")
     return host
 
 
