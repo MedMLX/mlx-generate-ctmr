@@ -243,7 +243,7 @@ print(result.image.shape, result.affine)  # (1, 1, 128, 128, 128) int16 image
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-generate-ctmr-ct`, `mlx-generate-ctmr-mr` and `mlx-generate-ctmr-mr-brain` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]"
+uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe mlx-generate-ctmr-ct
 ```
 
