@@ -20,7 +20,7 @@ import sys
 import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from os import PathLike
 from pathlib import Path
@@ -782,7 +782,10 @@ def _run_once(
         )
         _refuse_ct_outputs(output, resolved_mask, overwrite=overwrite)
     else:
-        options, resolved_mask = _prevalidated_ct
+        validated, resolved_mask = _prevalidated_ct
+        # The validated request holds the root seed. QC retries supply a new
+        # one for both direct CT sampling and the paired mask/CT lineage.
+        options = replace(validated, seed=seed)
     weights_dir = require_weights_dir(
         weights_path,
         networks=_CT_NETWORKS,

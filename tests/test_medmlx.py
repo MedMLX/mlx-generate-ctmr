@@ -229,6 +229,40 @@ def test_from_mask_end_to_end_on_metal(tiny_ct: Path, tmp_path: Path, metal: Mlx
     np.testing.assert_array_equal(data, repeat, err_msg="the same seed must reproduce the same CT")
 
 
+def test_qc_retry_reproduces_with_recorded_seed(
+    tiny_ct: Path, tmp_path: Path, metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected CT must be resampled, and the accepted seed must reproduce it."""
+    from mlx_generate_ctmr import ct_qc
+
+    verdicts = iter((ct_qc.CtQcVerdict.REJECT, ct_qc.CtQcVerdict.ACCEPT))
+
+    def decide(
+        image: HostArray, labels: HostArray, statistics: ct_qc.CtIntensityStatistics,
+    ) -> ct_qc.CtIntensityDecision:
+        return ct_qc.CtIntensityDecision(next(verdicts), (), statistics)
+
+    monkeypatch.setattr(ct_qc, "adjudicate_ct_intensity", decide)
+    mask = tmp_path / "mask.nii.gz"
+    labels = np.zeros((16, 16, 16), dtype=np.int16)
+    labels[2:14, 2:14, 2:14] = 200
+    labels[9:13, 4:8, 4:8] = 1
+    write_volume(mask, labels, np.diag((1.5, 1.5, 1.5, 1.0)), dtype=np.int16)
+    result = medmlx.run(
+        model="mlx-generate-ctmr-ct", output_dir=tmp_path / "qc", weights_path=tiny_ct,
+        label_map_path=mask, seed=3, ct_intensity_qc=True,
+    )
+    attempt_seed = result["details"]["generation_seed"]
+    assert isinstance(attempt_seed, int) and attempt_seed != 3
+    replay = medmlx.run(
+        model="mlx-generate-ctmr-ct", output_dir=tmp_path / "replay", weights_path=tiny_ct,
+        label_map_path=mask, seed=attempt_seed, ct_intensity_qc=False,
+    )
+    accepted = read_volume(result["outputs"]["image"], role="ct", dtype=None)
+    reproduced = read_volume(replay["outputs"]["image"], role="ct", dtype=None)
+    np.testing.assert_array_equal(accepted.data, reproduced.data)
+
+
 def test_ct_label_pair_uses_absolute_millimeter_tolerance(tmp_path: Path) -> None:
     image, mask = tmp_path / "ct.nii", tmp_path / "labels.nii"
     affine = np.eye(4)
