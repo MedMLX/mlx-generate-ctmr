@@ -53,8 +53,8 @@ def _geometry(
 ) -> tuple[tuple[int, ...], tuple[float, ...]]:
     """Resolve the MR output size (voxels) and spacing (mm), defaulting to the configuration.
 
-    Raises InvalidInputError unless the size is three multiples of 32 within the
-    dense FP32 graph limits and the spacing is three positive finite values.
+    Raises InvalidInputError unless the size is three multiples of 32 and the
+    spacing is three positive finite values.
     """
     size = config.output_size if output_size is None else tuple(output_size)
     spacing = config.spacing_mm if spacing_mm is None else tuple(spacing_mm)
@@ -63,9 +63,6 @@ def _geometry(
         for v in size
     ):
         raise InvalidInputError("MR output_size must be three positive multiples of 32")
-    # Same maximum latent volume as the existing dense FP32 CT graph, before allocation.
-    if np.prod(size) > 256**3 or any(v > 512 for v in size):
-        raise InvalidInputError("MR dense FP32 graph requires at most 256**3 voxels and axes <=512")
     if len(spacing) != 3 or any(
         isinstance(v, bool)
         or not isinstance(cast(object, v), int | float)

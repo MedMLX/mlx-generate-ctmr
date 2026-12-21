@@ -454,11 +454,9 @@ def test_from_mask_fast_fp16_and_bounded_stage_cache_limit(
             active = metal.set_cache_limit(256 << 20)
             assert active == 256 << 20
 
-        for setting in ("128", "unlimited"):
-            monkeypatch.setenv(CACHE_LIMIT_VARIABLE, setting)
-            metal.set_cache_limit(1024 << 20)
-            with medmlx.bounded_stage_cache_limit(metal, default_bytes=256 << 20):
-                active = metal.set_cache_limit(1024 << 20)
-                assert active == 1024 << 20
+        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "unlimited")
+        metal.set_cache_limit(1024 << 20)
+        with medmlx.bounded_stage_cache_limit(metal):
+            assert metal.set_cache_limit(1024 << 20) == 1024 << 20
     finally:
         metal.set_cache_limit(previous)

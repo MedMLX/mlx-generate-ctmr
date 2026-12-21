@@ -42,6 +42,26 @@ def query_chunk_size(batch: int, heads: int, queries: int, keys: int, itemsize: 
     budget = _budget.get()
     if budget is None:
         return None
+    return _rows_within(batch, heads, queries, keys, itemsize, budget)
+
+
+def device_query_chunk_size(
+    batch: int, heads: int, queries: int, keys: int, itemsize: int, *, device_bytes: int, limit: int
+) -> int:
+    """Return ``limit`` queries per chunk, fewer when the scratch estimate exceeds the device share.
+
+    The scratch share is a quarter of ``device_bytes`` (the GPU's recommended working
+    set). Whole query rows keep every key, so results do not depend on the chunk
+    size; a single row that cannot fit raises ValueError instead of running anyway.
+    """
+    if device_bytes < 1:
+        raise ValueError("device memory must be a positive byte count")
+    return min(limit, _rows_within(batch, heads, queries, keys, itemsize, device_bytes // 4))
+
+
+def _rows_within(
+    batch: int, heads: int, queries: int, keys: int, itemsize: int, budget: int
+) -> int:
     if min(batch, heads, queries, keys, itemsize) < 1:
         raise ValueError("attention dimensions and itemsize must be positive")
     row_bytes = 3 * batch * heads * keys * max(4, itemsize)

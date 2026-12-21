@@ -59,6 +59,7 @@ from medmlx_core.runtime import (
     import_mlx,
     mlx_default_device_name,
     probe_mlx_runtime,
+    recommended_cache_limit_bytes,
 )
 from medmlx_core.transforms import orient, orientation_transform
 from medmlx_core.volumes import read_volume, write_volume
@@ -874,26 +875,52 @@ def run(
     )
 
 
-_STAGE_CACHE_LIMIT = 512 << 20
+_UNLIMITED = -1
+
+
+def _cache_limit_override() -> int | None:
+    """Return the override in bytes, ``_UNLIMITED`` for off, or None when unset."""
+    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip().casefold()
+    if text in {"off", "unlimited", "none"}:
+        return _UNLIMITED
+    if not (text.isascii() and text.isdigit()):
+        raise InvalidInputError(
+            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
+            f"'unlimited'; got {raw!r}"
+        )
+    return int(text) << 20
 
 
 @contextmanager
 def bounded_stage_cache_limit(
-    mx: MlxRuntime, *, default_bytes: int = _STAGE_CACHE_LIMIT
+    mx: MlxRuntime, *, default_bytes: int | None = None
 ) -> Generator[None]:
-    """Cap MLX's free-buffer cache at ``default_bytes`` for one generation stage.
+    """Cap MLX's free-buffer cache for one generation stage, never above the caller's cap.
 
     Freed buffers from earlier networks are then returned before the VAE loads.
-    The cap sits at or below the RAM-adaptive default that ``import_mlx`` has
-    already applied. An explicit ``MEDMLX_MLX_CACHE_LIMIT_MB``, which
-    ``import_mlx`` also applies, is left in place. The prior limit is restored on
-    exit.
+    ``MEDMLX_MLX_CACHE_LIMIT_MB`` (non-negative MiB, or ``off``/``unlimited``/``none``)
+    is parsed as ``medmlx_core.runtime.apply_default_cache_limit`` does and, when
+    set, replaces the default; otherwise the default is
+    ``recommended_cache_limit_bytes()``. The stage limit is applied only if it
+    is stricter than the limit already in force (``import_mlx`` applies the same
+    default), so a stricter caller limit is never raised. The prior limit is
+    restored on exit.
     """
-    override = os.environ.get(CACHE_LIMIT_VARIABLE)
-    if override is not None and override.strip():
+    if default_bytes is None:
+        target = _cache_limit_override()
+        if target is None:
+            target = recommended_cache_limit_bytes()
+    else:
+        target = default_bytes
+    if target == _UNLIMITED:
         yield
         return
-    previous = mx.set_cache_limit(default_bytes)
+    previous = mx.set_cache_limit(target)
+    if previous < target:
+        mx.set_cache_limit(previous)
     try:
         yield
     finally:
