@@ -16,7 +16,7 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 
 <sub>Synthetic CT generated with paired masks (top) and synthetic T1, T2 and FLAIR brain MRI (bottom).</sub>
 
-[Model guide](https://medmlx.org/models/mlx-generate-ctmr/) · [Weights](https://huggingface.co/MedMLX/mlx-generate-ctmr) · [Original model](https://github.com/NVIDIA-Medtech/NV-Generate-CTMR)
+[Model guide](https://medmlx.org/models/mlx-generate-ctmr/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/mlx-generate-ctmr) · [Original model](https://github.com/NVIDIA-Medtech/NV-Generate-CTMR)
 
 </div>
 
