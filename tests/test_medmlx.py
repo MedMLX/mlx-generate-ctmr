@@ -406,7 +406,6 @@ def test_from_mask_fast_fp16_and_bounded_stage_cache_limit(
     tiny_ct: Path, tmp_path: Path, metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Runner exposes fast-fp16 end-to-end and respects MEDMLX_MLX_CACHE_LIMIT_MB."""
-    from medmlx_core.runtime import CACHE_LIMIT_VARIABLE
 
     label = np.zeros((16, 16, 16), dtype=np.int16)
     label[2:14, 2:14, 2:14] = 200
@@ -444,19 +443,3 @@ def test_from_mask_fast_fp16_and_bounded_stage_cache_limit(
     assert ct16.shape == ct32.shape and ct16.dtype == np.float32
     assert np.isfinite(ct16).all() and ct16.min() >= -1000.0 and ct16.max() <= 1000.0
     np.testing.assert_allclose(ct16, ct32, rtol=0.0, atol=25.0)
-
-    # bounded_stage_cache_limit caps unset runs and leaves the limit that
-    # import_mlx applied from an explicit MEDMLX_MLX_CACHE_LIMIT_MB in place.
-    monkeypatch.delenv(CACHE_LIMIT_VARIABLE, raising=False)
-    previous = metal.set_cache_limit(1024 << 20)
-    try:
-        with medmlx.bounded_stage_cache_limit(metal, default_bytes=256 << 20):
-            active = metal.set_cache_limit(256 << 20)
-            assert active == 256 << 20
-
-        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "unlimited")
-        metal.set_cache_limit(1024 << 20)
-        with medmlx.bounded_stage_cache_limit(metal):
-            assert metal.set_cache_limit(1024 << 20) == 1024 << 20
-    finally:
-        metal.set_cache_limit(previous)

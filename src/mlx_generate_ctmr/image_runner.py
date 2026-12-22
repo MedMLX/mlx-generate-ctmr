@@ -18,7 +18,7 @@ import numpy as np
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import publish
 from medmlx_core.outputs import artifact
-from medmlx_core.runtime import import_mlx
+from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.volumes import write_volume
 
 from mlx_generate_ctmr._records import RunResult
@@ -318,12 +318,11 @@ def _execute_image(
     if sampling, validation or saving fails.
     """
     from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
-    from mlx_generate_ctmr.medmlx import bounded_stage_cache_limit
 
     started = time.perf_counter()
     mx = import_mlx()
     vae: dict[str, Array] = {}
-    with bounded_stage_cache_limit(mx):
+    with bounded_cache_limit(mx):
         mx.reset_peak_memory()
         try:
             sampled, diffusion_load_s = _sample_owned_image_latent(

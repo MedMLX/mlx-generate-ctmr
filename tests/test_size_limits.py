@@ -6,9 +6,8 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
-from medmlx_core.runtime import CACHE_LIMIT_VARIABLE, recommended_cache_limit_bytes
 
-from mlx_generate_ctmr import attention, medmlx
+from mlx_generate_ctmr import attention
 from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.attention import spatial_attention_ncdhw
 from mlx_generate_ctmr.attention_budget import device_query_chunk_size
@@ -102,34 +101,3 @@ def test_chunk_shrinks_with_device_memory_and_refuses_unfittable_rows() -> None:
     assert 3 * 8 * 10**6 * 4 * small <= (1 << 34) // 4
     with pytest.raises(ValueError, match="at least"):
         device_query_chunk_size(1, 8, 10**6, 10**6, 4, device_bytes=1 << 20, limit=1024)
-
-
-def test_stage_cache_limit_honors_override_and_never_raises(
-    metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The override sets the stage limit; unset uses the core default; stricter caps stay."""
-    previous = metal.set_cache_limit(4096 << 20)
-    try:
-        monkeypatch.delenv(CACHE_LIMIT_VARIABLE, raising=False)
-        with medmlx.bounded_stage_cache_limit(metal):
-            assert metal.set_cache_limit(0) == min(recommended_cache_limit_bytes(), 4096 << 20)
-        assert metal.set_cache_limit(4096 << 20) == 4096 << 20
-        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "128")
-        with medmlx.bounded_stage_cache_limit(metal):
-            assert metal.set_cache_limit(0) == 128 << 20
-        metal.set_cache_limit(64 << 20)
-        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "8192")
-        with medmlx.bounded_stage_cache_limit(metal):
-            assert metal.set_cache_limit(64 << 20) == 64 << 20
-        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "unlimited")
-        metal.set_cache_limit(1024 << 20)
-        with medmlx.bounded_stage_cache_limit(metal):
-            assert metal.set_cache_limit(1024 << 20) == 1024 << 20
-        monkeypatch.setenv(CACHE_LIMIT_VARIABLE, "lots")
-        with (
-            pytest.raises(Exception, match="MEDMLX_MLX_CACHE_LIMIT_MB"),
-            medmlx.bounded_stage_cache_limit(metal),
-        ):
-            pass
-    finally:
-        metal.set_cache_limit(previous)

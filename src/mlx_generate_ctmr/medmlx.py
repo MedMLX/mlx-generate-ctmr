@@ -16,11 +16,10 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import sys
 import time
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from os import PathLike
@@ -55,11 +54,10 @@ from medmlx_core.maisi import (
 )
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.runtime import (
-    CACHE_LIMIT_VARIABLE,
+    bounded_cache_limit,
     import_mlx,
     mlx_default_device_name,
     probe_mlx_runtime,
-    recommended_cache_limit_bytes,
 )
 from medmlx_core.transforms import orient, orientation_transform
 from medmlx_core.volumes import read_volume, write_volume
@@ -875,58 +873,6 @@ def run(
     )
 
 
-_UNLIMITED = -1
-
-
-def _cache_limit_override() -> int | None:
-    """Return the override in bytes, ``_UNLIMITED`` for off, or None when unset."""
-    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
-    if raw is None or not raw.strip():
-        return None
-    text = raw.strip().casefold()
-    if text in {"off", "unlimited", "none"}:
-        return _UNLIMITED
-    if not (text.isascii() and text.isdigit()):
-        raise InvalidInputError(
-            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
-            f"'unlimited'; got {raw!r}"
-        )
-    return int(text) << 20
-
-
-@contextmanager
-def bounded_stage_cache_limit(
-    mx: MlxRuntime, *, default_bytes: int | None = None
-) -> Generator[None]:
-    """Cap MLX's free-buffer cache for one generation stage, never above the caller's cap.
-
-    Freed buffers from earlier networks are then returned before the VAE loads.
-    ``MEDMLX_MLX_CACHE_LIMIT_MB`` (non-negative MiB, or ``off``/``unlimited``/``none``)
-    is parsed as ``medmlx_core.runtime.apply_default_cache_limit`` does and, when
-    set, replaces the default; otherwise the default is
-    ``recommended_cache_limit_bytes()``. The stage limit is applied only if it
-    is stricter than the limit already in force (``import_mlx`` applies the same
-    default), so a stricter caller limit is never raised. The prior limit is
-    restored on exit.
-    """
-    if default_bytes is None:
-        target = _cache_limit_override()
-        if target is None:
-            target = recommended_cache_limit_bytes()
-    else:
-        target = default_bytes
-    if target == _UNLIMITED:
-        yield
-        return
-    previous = mx.set_cache_limit(target)
-    if previous < target:
-        mx.set_cache_limit(previous)
-    try:
-        yield
-    finally:
-        mx.set_cache_limit(previous)
-
-
 def _release_mlx_cache() -> None:
     """Return MLX's cached buffers to the system after a generation attempt.
 
@@ -1346,7 +1292,7 @@ def _run_from_mask(
         from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
 
         vae_weights: dict[str, Array] = {}
-        with bounded_stage_cache_limit(mx):
+        with bounded_cache_limit(mx):
             mx.reset_peak_memory()
             try:
                 sampled, diffusion_load_s = _sample_owned_ct_latent(
@@ -1601,7 +1547,7 @@ def _run_paired_mask_stage(
         from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
 
         vae_weights: dict[str, Array] = {}
-        with bounded_stage_cache_limit(mx):
+        with bounded_cache_limit(mx):
             mx.reset_peak_memory()
             try:
                 latent, scale_factor = _sample_owned_mask_latent(
