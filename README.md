@@ -7,7 +7,7 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 [![PyPI](https://img.shields.io/pypi/v/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-generate-ctmr.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.9.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.10.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/mlx-generate-ctmr)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -38,7 +38,7 @@ give the precision and settings of these measurements.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "mlx-generate-ctmr>=0.9.0"
+uv pip install "mlx-generate-ctmr>=0.10.0"
 ```
 
 ## Run
@@ -126,8 +126,8 @@ For brain MRI use MR-Brain. NVIDIA lists few MR-Brain training scans for MRA, an
 MRA output is of low quality.
 
 - The `guidance_scale` defaults are those of the pinned inference configurations.
-- `output_size` axes must be positive multiples of 32, at most 512 each and 256³ voxels
-  in total.
+- `output_size` axes must be positive multiples of 32. Larger grids need more memory and
+  time.
 - Outputs are int16, with a diagonal RAS affine from `spacing_mm`. As upstream, decoded
   values are multiplied by 1000, clipped below zero only and truncated, so intensities
   are arbitrary scaled units.
@@ -249,4 +249,4 @@ medmlx describe mlx-generate-ctmr-ct
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.9.0/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.9.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. General-MR weights have noncommercial terms; CT component terms require publisher clarification.
+[Apache-2.0](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.10.0/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.10.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. General-MR weights have noncommercial terms; CT component terms require publisher clarification.
