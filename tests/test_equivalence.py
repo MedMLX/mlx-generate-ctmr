@@ -43,7 +43,9 @@ def test_models_match_monai(kind: str, metal: MlxRuntime):
     )
     fixture_path = directory / f"{kind}.npz"
     if not fixture_path.is_file():
-        pytest.skip(f"Missing reference fixture {fixture_path}")
+        raise FileNotFoundError(
+            f"{fixture_path} is missing. Record it as described in tests/README.md"
+        )
     with load_fixture(fixture_path) as fixture:
         metadata = json.loads(str(fixture["metadata"]))
         assert metadata["recorded_platform"] == "darwin-arm64"
