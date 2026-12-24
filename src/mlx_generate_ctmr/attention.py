@@ -20,14 +20,13 @@ from medmlx_core.layout import (
 from medmlx_core.ops import linear
 
 from mlx_generate_ctmr import fast_fp16, fast_fp32
-from mlx_generate_ctmr.attention_budget import query_chunk_size
+from mlx_generate_ctmr.attention_budget import device_query_chunk_size, query_chunk_size
 from mlx_generate_ctmr.precision import active_precision, is_fast_precision, unet_arithmetic
 
 # Attention here is dense: it builds a (tokens x tokens) score matrix per head.
-# Inputs above 32**3 tokens are refused before allocating, and queries are
-# evaluated 1024 at a time once the token count reaches the trigger so peak
-# memory stays bounded.
-_MAX_SELF_ATTENTION_TOKENS = 32 * 32 * 32
+# Queries are evaluated 1024 at a time once the token count reaches the trigger,
+# fewer when the score scratch would exceed a quarter of the device's recommended
+# working set, so peak memory stays bounded for any token count.
 _QUERY_CHUNK_TRIGGER_TOKENS = 32 * 32 * 32
 _QUERY_CHUNK_TOKENS = 1024
 _SELF_WEIGHT_KEYS = (
@@ -110,12 +109,11 @@ def spatial_attention_ncdhw(
     attention, which needs no query chunking.
 
     Raises:
-        ValueError: If ``x`` is not NCDHW, has more than 32768 spatial tokens, is
-            missing weights, or ``C`` is not divisible by ``num_head_channels``.
+        ValueError: If ``x`` is not NCDHW, is missing weights, or ``C`` is not
+            divisible by ``num_head_channels``.
     """
 
     require_ncdhw(x, name="attention input")
-    _require_token_budget(x)
     required = _SELF_WEIGHT_KEYS + (_SELF_FC_WEIGHT_KEYS if include_fc else ())
     missing = [key for key in required if key not in weights]
     if missing:
@@ -209,12 +207,10 @@ def spatial_transformer_ncdhw(
     context token reduces to its projected value.
 
     Raises:
-        ValueError: If shapes or weights do not match, or ``x`` has more than 32768
-            spatial tokens.
+        ValueError: If shapes or weights do not match.
     """
 
     require_ncdhw(x, name="transformer input")
-    _require_token_budget(x)
     missing = [key for key in _TRANSFORMER_WEIGHT_KEYS if key not in weights]
     if missing:
         raise ValueError("transformer weights missing: " + ", ".join(missing))
@@ -479,11 +475,18 @@ def _scaled_dot_product_attention(
         int(query.itemsize),
     )
     if chunk_size is None and allow_query_chunking:
-        chunk_size = (
-            _QUERY_CHUNK_TOKENS
-            if int(query.shape[2]) >= _QUERY_CHUNK_TRIGGER_TOKENS
-            else int(query.shape[2])
-        )
+        if int(query.shape[2]) >= _QUERY_CHUNK_TRIGGER_TOKENS:
+            chunk_size = device_query_chunk_size(
+                int(query.shape[0]),
+                int(query.shape[1]),
+                int(query.shape[2]),
+                int(key.shape[2]),
+                int(query.itemsize),
+                device_bytes=int(mx.device_info()["max_recommended_working_set_size"]),
+                limit=_QUERY_CHUNK_TOKENS,
+            )
+        else:
+            chunk_size = int(query.shape[2])
     if chunk_size is not None and chunk_size < int(query.shape[2]):
         return _query_chunked_scaled_dot_product_attention(
             query,
@@ -549,13 +552,6 @@ def _heads_and_scale(channels: int, num_head_channels: int) -> tuple[int, float]
         raise ValueError("num_channels must be divisible by num_head_channels")
     heads = channels // num_head_channels
     return heads, float(num_head_channels) ** -0.5
-
-
-def _require_token_budget(x: Array) -> None:
-    """Reject a spatial grid exceeding the transformer token limit."""
-    tokens = int(x.shape[2]) * int(x.shape[3]) * int(x.shape[4])
-    if tokens > _MAX_SELF_ATTENTION_TOKENS:
-        raise ValueError(f"self-attention supports at most 32768 spatial tokens; got {tokens}")
 
 
 def _spatial_shape(x: Array) -> tuple[int, int, int, int, int]:

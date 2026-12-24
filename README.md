@@ -16,7 +16,7 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 
 <sub>Synthetic CT generated with paired masks (top) and synthetic T1, T2 and FLAIR brain MRI (bottom).</sub>
 
-[Model guide](https://medmlx.org/models/mlx-generate-ctmr/) · [Weights](https://huggingface.co/MedMLX/mlx-generate-ctmr) · [Original model](https://github.com/NVIDIA-Medtech/NV-Generate-CTMR)
+[Model guide](https://medmlx.org/models/mlx-generate-ctmr/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/mlx-generate-ctmr) · [Original model](https://github.com/NVIDIA-Medtech/NV-Generate-CTMR)
 
 </div>
 
@@ -240,18 +240,12 @@ print(result.image.shape, result.affine)  # (1, 1, 128, 128, 128) int16 image
 
 ## Use with MedMLX
 
-Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-generate-ctmr-ct`, `mlx-generate-ctmr-mr` and `mlx-generate-ctmr-mr-brain` from an MCP client. Weights download on first use.
+Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-generate-ctmr-ct`, `mlx-generate-ctmr-mr` and `mlx-generate-ctmr-mr-brain` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]"
-MEDMLX="$(uv tool dir --bin --color never)/medmlx"
-mkdir -p "$HOME/medmlx-work"
-claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
+uv tool install --python 3.13 "medmlx[all,mcp]"
+medmlx describe mlx-generate-ctmr-ct
 ```
-
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe mlx-generate-ctmr-ct`.
-
-> **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 

@@ -18,7 +18,7 @@ import numpy as np
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import publish
 from medmlx_core.outputs import artifact
-from medmlx_core.runtime import import_mlx
+from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.volumes import write_volume
 
 from mlx_generate_ctmr._records import RunResult
@@ -53,8 +53,8 @@ def _geometry(
 ) -> tuple[tuple[int, ...], tuple[float, ...]]:
     """Resolve the MR output size (voxels) and spacing (mm), defaulting to the configuration.
 
-    Raises InvalidInputError unless the size is three multiples of 32 within the
-    dense FP32 graph limits and the spacing is three positive finite values.
+    Raises InvalidInputError unless the size is three multiples of 32 and the
+    spacing is three positive finite values.
     """
     size = config.output_size if output_size is None else tuple(output_size)
     spacing = config.spacing_mm if spacing_mm is None else tuple(spacing_mm)
@@ -63,9 +63,6 @@ def _geometry(
         for v in size
     ):
         raise InvalidInputError("MR output_size must be three positive multiples of 32")
-    # Same maximum latent volume as the existing dense FP32 CT graph, before allocation.
-    if np.prod(size) > 256**3 or any(v > 512 for v in size):
-        raise InvalidInputError("MR dense FP32 graph requires at most 256**3 voxels and axes <=512")
     if len(spacing) != 3 or any(
         isinstance(v, bool)
         or not isinstance(cast(object, v), int | float)
@@ -321,12 +318,11 @@ def _execute_image(
     if sampling, validation or saving fails.
     """
     from mlx_generate_ctmr.fast_fp32 import drop_packed_weights
-    from mlx_generate_ctmr.medmlx import bounded_stage_cache_limit
 
     started = time.perf_counter()
     mx = import_mlx()
     vae: dict[str, Array] = {}
-    with bounded_stage_cache_limit(mx):
+    with bounded_cache_limit(mx):
         mx.reset_peak_memory()
         try:
             sampled, diffusion_load_s = _sample_owned_image_latent(
