@@ -72,7 +72,7 @@ from mlx_generate_ctmr._records import (
     RunResult,
 )
 from mlx_generate_ctmr.attention_budget import attention_memory_budget
-from mlx_generate_ctmr.configurations import Configuration, get_configuration
+from mlx_generate_ctmr.configurations import get_configuration
 from mlx_generate_ctmr.decode import DEFAULT_OVERLAP, DEFAULT_ROI_SIZE
 from mlx_generate_ctmr.from_mask import (
     FromMaskLatent,
@@ -702,8 +702,7 @@ def run(
             raise InvalidInputError(f"Invalid CT QC statistics: {error}") from error
         # Each QC attempt writes its own outputs; refuse any conflict before the first.
         planned_outputs = [attempt_directory(output, index) for index in range(ct_qc_max_attempts)]
-    image_request: ImageRequest | None = None
-    prevalidated_ct: tuple[_Options, Path | None] | None = None
+    request: ImageRequest | tuple[_Options, Path | None]
     # Check every argument before downloading weights, so a typo fails at once.
     if configuration == "ct":
         options, resolved_mask = _check_ct_request(
@@ -733,7 +732,7 @@ def run(
             mask_database_path=mask_database_path,
             mask_directory=mask_directory,
         )
-        prevalidated_ct = (options, resolved_mask)
+        request = (options, resolved_mask)
     else:
         from mlx_generate_ctmr.image_runner import check_image_request
 
@@ -750,7 +749,7 @@ def run(
             mask_directory=mask_directory,
             mask_generation_num_inference_steps=mask_generation_num_inference_steps,
         )
-        image_request = check_image_request(
+        request = check_image_request(
             output_dir=output,
             configuration=configuration,
             modality=modality,
@@ -770,7 +769,6 @@ def run(
 
     folder = model_folder(model, weights_path)
     managed_root = folder.parent if weights_path is None else None
-    weights_path = folder
     if configuration == "ct":
         # Managed downloads keep mask/ beside the selected ct/ folder; explicit
         # local model folders can instead contain mask/ themselves.
@@ -823,31 +821,13 @@ def run(
                 result = _run_once(
                     output_dir=attempt_output,
                     seed=attempt_seed,
-                    weights_path=weights_path,
-                    configuration=configuration,
-                    modality=modality,
-                    output_size=output_size,
-                    spacing_mm=spacing_mm,
-                    guidance_scale=guidance_scale,
-                    guidance_execution=guidance_execution,
-                    label_map_path=label_map_path,
-                    anatomy=anatomy,
-                    anatomy_size=anatomy_size,
+                    weights_path=folder,
+                    request=request,
                     mask_weights_path=mask_weights_path,
                     mask_label_dict_path=mask_label_dict_path,
                     anatomy_size_conditions_path=anatomy_size_conditions_path,
-                    generation_mode=generation_mode,
-                    body_regions=body_regions,
                     mask_database_path=mask_database_path,
                     mask_directory=mask_directory,
-                    num_inference_steps=num_inference_steps,
-                    mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-                    sliding_window_size=sliding_window_size,
-                    sliding_window_overlap=sliding_window_overlap,
-                    autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-                    overwrite=overwrite,
-                    _prevalidated_ct=prevalidated_ct,
-                    _prevalidated_image=image_request,
                 )
         finally:
             _release_mlx_cache()
@@ -889,121 +869,30 @@ def _release_mlx_cache() -> None:
 
 def _run_once(
     *,
-    output_dir: _PathArg,
-    weights_path: _PathArg,
-    configuration: ConfigurationName = "ct",
-    modality: str | int | None = None,
-    output_size: Sequence[int] | None = None,
-    spacing_mm: Sequence[float] | None = None,
-    guidance_scale: float | None = None,
-    guidance_execution: GuidanceExecution = "batched",
-    label_map_path: _PathArg | None = None,
-    anatomy: Sequence[str] | None = None,
-    anatomy_size: Mapping[str, float] | None = None,
-    mask_weights_path: _PathArg | None = None,
-    mask_label_dict_path: _PathArg | None = None,
-    anatomy_size_conditions_path: _PathArg | None = None,
-    generation_mode: GenerationMode | None = None,
-    body_regions: Sequence[str] = (),
-    mask_database_path: _PathArg | None = None,
-    mask_directory: _PathArg | None = None,
-    seed: int = 0,
-    num_inference_steps: int | None = None,
-    mask_generation_num_inference_steps: int | None = None,
-    sliding_window_size: Sequence[int] | None = None,
-    sliding_window_overlap: float | None = None,
-    autoencoder_tp_num_splits: int | None = None,
-    overwrite: bool = False,
-    _prevalidated_ct: tuple[_Options, Path | None] | None = None,
-    _prevalidated_image: ImageRequest | None = None,
+    output_dir: Path,
+    seed: int,
+    weights_path: Path,
+    request: ImageRequest | tuple[_Options, Path | None],
+    mask_weights_path: _PathArg | None,
+    mask_label_dict_path: _PathArg | None,
+    anatomy_size_conditions_path: _PathArg | None,
+    mask_database_path: _PathArg | None,
+    mask_directory: _PathArg | None,
 ) -> RunResult[str]:
-    """Generate a synthetic CT and its MAISI label map on the MLX Metal GPU.
+    """Generate once from a request that :func:`run` already validated.
 
-    ``configuration='mr'`` or ``'mr-brain'`` instead generates one image without
-    labels (``generation_mode='image'``). ``modality`` is an upstream name or index;
-    omitted, it defaults to T1 (9). ``output_size``, ``spacing_mm`` and
-    ``guidance_scale`` default to the pinned variant JSON. MR weights contain VAE
-    and UNet tensors in ``model.safetensors``. The output is
-    int16 MR intensity on a diagonal RAS affine, without an upper intensity clip.
-
-    ``from_mask`` (the default when ``label_map_path`` is given) renders a CT from a 3D
-    MAISI label NIfTI with labels 0..132 plus body label 200, at 256x256x128 or
-    256x256x256. The mask is reoriented to its closest canonical RAS grid
-    (``input_mask_ras.nii.gz``), and the CT and label map are written on that grid:
-    the input's voxels with permuted or flipped axes and the matching affine.
-    Background enclosed by the body in an axial slice is filled with label 200
-    before conditioning.
-
-    ``paired`` (the default otherwise) generates a learned mask when size controls
-    are supplied, or selects and augments a mask from ``mask_database_path`` and
-    ``mask_directory`` otherwise. Anatomy selections use canonical MAISI names;
-    size scales are 0..1 or -1, with at most one controlled tumor. Archive selection
-    accepts ``body_regions``. Requested output geometry defaults to 256x256x256 at
-    1.5 mm and is resampled with nearest-neighbor spacing and centered crop/pad.
-    Delivered labels keep requested anatomy and fold other anatomy into body 200.
-
-    For CT, ``weights_path`` contains VAE, UNet and ControlNet tensors in
-    ``model.safetensors``. Learned paired runs also need ``mask_weights_path``
-    with mask-generation ``model.safetensors``, the source
-    ``configs/label_dict_124_to_132.json`` as ``mask_label_dict_path``, and
-    ``datasets/all_anatomy_size_conditions.json`` as ``anatomy_size_conditions_path``.
-    Archive-based paired runs instead require the mask database and directory.
-
-    ``seed`` seeds the from-mask latent; a paired run derives distinct mask and CT
-    seeds from it. Inference steps are 1..1000; defaults are 30 rflow steps and
-    1000 mask DDPM steps. Every output requires human review and is not ground truth.
+    ``request`` is an MR image request, or the CT options with the resolved from-mask
+    input (``None`` for paired generation). For CT, ``seed`` replaces the options' root
+    seed, because each QC retry supplies a new one for direct CT sampling and for the
+    paired mask/CT lineage.
     """
-
-    if _prevalidated_image is not None:
+    if not isinstance(request, tuple):
         from mlx_generate_ctmr.image_runner import run_image
 
-        return run_image(_prevalidated_image, weights_path=weights_path)
-    config = get_configuration(configuration)
-    config.modality_index(modality)
-    if config.name is not Configuration.CT:
-        from mlx_generate_ctmr.image_runner import check_image_request, run_image
-
-        request = check_image_request(
-            output_dir=output_dir,
-            configuration=configuration,
-            modality=modality,
-            output_size=output_size,
-            spacing_mm=spacing_mm,
-            guidance_scale=guidance_scale,
-            guidance_execution=guidance_execution,
-            seed=seed,
-            num_inference_steps=num_inference_steps,
-            sliding_window_size=sliding_window_size,
-            sliding_window_overlap=sliding_window_overlap,
-            autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-            overwrite=overwrite,
-        )
         return run_image(request, weights_path=weights_path)
-    output = Path(output_dir).expanduser().resolve()
-    if _prevalidated_ct is None:
-        options, resolved_mask = _check_ct_request(
-            guidance_scale=guidance_scale,
-            guidance_execution=guidance_execution,
-            label_map_path=label_map_path,
-            anatomy=anatomy,
-            anatomy_size=anatomy_size,
-            generation_mode=generation_mode,
-            body_regions=body_regions,
-            output_size=output_size,
-            spacing_mm=spacing_mm,
-            seed=seed,
-            num_inference_steps=num_inference_steps,
-            mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-            sliding_window_size=sliding_window_size,
-            sliding_window_overlap=sliding_window_overlap,
-            autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-        )
-        _refuse_ct_outputs(output, resolved_mask, overwrite=overwrite)
-    else:
-        validated, resolved_mask = _prevalidated_ct
-        # The validated request holds the root seed. QC retries supply a new
-        # one for both direct CT sampling and the paired mask/CT lineage.
-        options = replace(validated, seed=seed)
+    output = output_dir.resolve()
+    validated, resolved_mask = request
+    options = replace(validated, seed=seed)
     weights_dir = require_weights_dir(
         weights_path,
         networks=_CT_NETWORKS,
