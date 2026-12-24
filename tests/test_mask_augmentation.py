@@ -77,7 +77,7 @@ def test_composed_augmentation_matches_pinned_source(tumor: int) -> None:
     root = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default)))
     path = root / "archive_augmentation_source.npz"
     if not path.is_file():
-        pytest.skip(f"Missing real-reference fixture {path}")
+        raise FileNotFoundError(f"{path} is missing. Record it as described in tests/README.md")
     with np.load(path, allow_pickle=False) as fixture:
         assert fixture["source_revision"].tolist() == ["5cb04e82fed71f2fe64a2617ab695be1f5a37fea"]
         actual = augment_archive_mask(fixture[f"input_{tumor}"], seed=4)

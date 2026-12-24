@@ -53,13 +53,13 @@ class RFlowProtocol(Protocol):
         model_output: torch.Tensor,
         timestep: int | float,
         sample: torch.Tensor,
-        next_timestep: int | None,
+        next_timestep: float | None,
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
-def _step_list(timesteps: torch.Tensor) -> list[int]:
-    array = np.asarray(timesteps.detach().cpu(), dtype=np.int64).reshape(-1)
-    return [int(array[index]) for index in range(int(array.size))]
+def _step_list(timesteps: torch.Tensor) -> list[float]:
+    """Keep the schedule's fractional steps, which the source passes to its networks."""
+    return [float(value) for value in timesteps.numpy().reshape(-1)]
 
 
 def packed(label: HostArray) -> torch.Tensor:
@@ -211,8 +211,8 @@ def main() -> None:
                 cls = from_numpy(arrays["input.class_labels"]).long()
                 spacing = from_numpy(arrays["input.spacing"])
                 for index, timestep in enumerate(times):
-                    next_t: int | None = times[index + 1] if index + 1 < len(times) else 0
-                    t = torch.tensor([float(timestep)], dtype=torch.float32)
+                    next_t = times[index + 1] if index + 1 < len(times) else 0.0
+                    t = torch.tensor([timestep], dtype=torch.float32)
                     down, mid = cast(
                         tuple[list[torch.Tensor], torch.Tensor],
                         control(latent, t, condition, class_labels=cls),
