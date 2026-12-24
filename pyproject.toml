@@ -117,10 +117,6 @@ environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", ]
 
-# Use the shared cache cap until medmlx-core 0.3.10 is on PyPI.
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "8432d13edfd154134b60619c7c6ec3488b26f691", subdirectory = "packages/core" }
-
 [tool.hatch.build.targets.sdist]
 only-include = [
   "src/mlx_generate_ctmr",
