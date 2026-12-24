@@ -1738,32 +1738,20 @@ def _child_seed(root_seed: int, stage: str) -> int:
     return int.from_bytes(digest[:4], "big") & 0x7FFF_FFFF
 
 
-def prepare_maisi_mask(source: Path, destination: Path) -> MaskFacts:
-    """Validate decoded MAISI labels and save their canonical RAS copy in millimeters.
+def _read_maisi_mask(source: Path) -> tuple[HostArray, Float64Array, MaskFacts]:
+    """Validate a MAISI mask and return its canonical RAS labels, affine and facts.
 
-    Normalize spatial units, including affine translations and coded forms, without
-    resampling. Unspecified spatial units retain the established mm interpretation.
-    The copy at ``destination`` has its axes permuted or flipped to RAS and an
-    integer dtype (exactly integer-valued floating-point labels become uint8).
-    Validate the decoded labels before narrowing their dtype.
-    Returns the canonical ``shape``, header ``spacing`` (mm) and the sorted unique
-    ``labels``.
+    Spatial units, including affine translations and coded forms, are normalized to
+    millimeters without resampling; unspecified units are read as millimeters. Axes
+    are permuted or flipped to RAS. Labels are validated before exactly integer-valued
+    floating-point labels are narrowed to uint8. The facts are the canonical ``shape``,
+    header ``spacing`` (mm) and the sorted unique ``labels``. Nothing is written, so a
+    caller can apply further checks before saving.
 
     Raises:
         InvalidInputError: If the file is unreadable or not 3D, the grid or spacing
             is outside the MAISI mask contract, or the labels are non-integral,
             outside 0..132 plus 200, or lack body label 200.
-    """
-
-    data, affine, facts = _read_maisi_mask(source)
-    publish({destination: lambda staged: write_volume(staged, data, affine, dtype=data.dtype.type)})
-    return facts
-
-
-def _read_maisi_mask(source: Path) -> tuple[HostArray, Float64Array, MaskFacts]:
-    """Validate a MAISI mask as ``prepare_maisi_mask`` does and return its canonical arrays.
-
-    Nothing is written, so a caller can apply further checks before saving.
     """
     volume = read_volume(source, role="MAISI mask", dtype=None)
     ornt = orientation_transform(volume.affine, "RAS")
@@ -2320,7 +2308,6 @@ __all__ = [
     "derive_seed_lineage",
     "options_payload",
     "output_label_table",
-    "prepare_maisi_mask",
     "run",
     "validate_output_pair",
 ]

@@ -1,8 +1,8 @@
-"""Dedicated paired-mask MAISI autoencoder wrappers on top of shared VAE blocks."""
+"""Dedicated paired-mask MAISI decoder wrapper on top of shared VAE blocks."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -12,10 +12,7 @@ if TYPE_CHECKING:
 from collections.abc import Mapping
 
 from mlx_generate_ctmr.precision import vae_arithmetic
-from mlx_generate_ctmr.vae import (
-    decode_vae_ncdhw,
-    encode_vae_ncdhw,
-)
+from mlx_generate_ctmr.vae import decode_vae_ncdhw
 
 MASK_LOGIT_CHANNELS = 125
 
@@ -42,30 +39,6 @@ PRODUCTION_MASK_VAE_CONSTRUCTOR: VaeConstructor = {
     "print_info": False,
     "save_mem": False,
 }
-
-
-def encode_mask_vae_ncdhw(
-    packed_label: Array,
-    weights: Mapping[str, Array],
-    *,
-    constructor: VaeConstructor,
-    mx: MlxRuntime,
-) -> tuple[Array, Array]:
-    """Encode packed label bits to ``(mu, sigma)`` latents.
-
-    With the production constructor, input is ``(N, 8, D, H, W)``; when the
-    spatial dimensions are divisible by 4, each latent is
-    ``(N, 4, D/4, H/4, W/4)``. The packing is the one produced by
-    ``condition.binarize_labels_ncdhw``. Custom constructors determine the latent
-    channels and spatial reduction.
-    """
-
-    return encode_vae_ncdhw(
-        packed_label,
-        weights,
-        constructor=_encoder_constructor(constructor),
-        mx=mx,
-    )
 
 
 def decode_mask_vae_ncdhw(
@@ -96,13 +69,6 @@ def decode_mask_vae_ncdhw(
             f"mask VAE logits must have {MASK_LOGIT_CHANNELS} channels; got {int(logits.shape[1])}"
         )
     return post_quant, logits
-
-
-def _encoder_constructor(constructor: VaeConstructor) -> VaeConstructor:
-    """Derive the encoder constructor from the mask VAE configuration."""
-    resolved = cast("VaeConstructor", dict(constructor))
-    resolved["use_convtranspose"] = False
-    return resolved
 
 
 def _refuse_unsupported(constructor: VaeConstructor) -> None:

@@ -16,7 +16,7 @@ from mlx_generate_ctmr.mask_decode import (
     sliding_window_decode_mask_labels_ncdhw,
     sliding_window_decode_mask_logits_ncdhw,
 )
-from mlx_generate_ctmr.mask_vae import decode_mask_vae_ncdhw, encode_mask_vae_ncdhw
+from mlx_generate_ctmr.mask_vae import decode_mask_vae_ncdhw
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     from mlx_generate_ctmr._types import VaeConstructor
 
 
-def test_mask_vae_encode_decode_matches_pinned_torch(mx: MlxRuntime) -> None:
-    """Compare mask VAE encoding and decoding with the source."""
+def test_mask_vae_decode_matches_pinned_torch(mx: MlxRuntime) -> None:
+    """Decode a latent from the source encoder and compare with the source."""
     constructor: VaeConstructor = {
         "spatial_dims": 3,
         "in_channels": 8,
@@ -54,15 +54,13 @@ def test_mask_vae_encode_decode_matches_pinned_torch(mx: MlxRuntime) -> None:
             parameter.normal_(0.0, 0.02)
     packed = torch.randn(1, 8, 16, 16, 16)
     with torch.inference_mode():
-        z_mu_t, z_sigma_t = module.encode(packed)
-        logits_t = module.decode(z_mu_t)
+        latent, _sigma = module.encode(packed)
+        expected = module.decode(latent)
     weights = {name: as_fp32(value.numpy(), mx) for name, value in module.state_dict().items()}
-    z_mu, z_sigma = encode_mask_vae_ncdhw(
-        as_fp32(packed.numpy(), mx), weights, constructor=constructor, mx=mx
+    _post_quant, logits = decode_mask_vae_ncdhw(
+        as_fp32(latent.numpy(), mx), weights, constructor=constructor, mx=mx
     )
-    _post_quant, logits = decode_mask_vae_ncdhw(z_mu, weights, constructor=constructor, mx=mx)
-    for actual, expected in ((z_mu, z_mu_t), (z_sigma, z_sigma_t), (logits, logits_t)):
-        np.testing.assert_allclose(as_numpy(actual), expected.numpy(), rtol=VAE_RTOL, atol=VAE_ATOL)
+    np.testing.assert_allclose(as_numpy(logits), expected.numpy(), rtol=VAE_RTOL, atol=VAE_ATOL)
 
 
 def test_mask_labels_match_blended_logits_with_padding_and_overlap(mx: MlxRuntime) -> None:

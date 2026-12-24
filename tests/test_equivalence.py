@@ -22,7 +22,6 @@ FIXTURES = Path(__file__).parent / "fixtures" / "darwin-arm64"
 CASES = (
     "vae",
     "mask_unet",
-    "mask_encode",
     "rflow",
     "mask_ddpm",
     "unet",
@@ -38,7 +37,7 @@ def test_models_match_monai(kind: str, metal: MlxRuntime):
     """Compare native model fixtures with recorded MONAI outputs."""
     directory = (
         FIXTURES.parents[2] / "work/real-reference"
-        if kind in {"vae", "mask_encode", "controlnet", "from_mask"}
+        if kind in {"controlnet", "from_mask"}
         else FIXTURES
     )
     fixture_path = directory / f"{kind}.npz"

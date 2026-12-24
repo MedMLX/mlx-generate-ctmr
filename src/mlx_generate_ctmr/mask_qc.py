@@ -203,30 +203,6 @@ def validate_maisi_mask(
     )
 
 
-def require_valid_maisi_mask(
-    labels: object,
-    *,
-    spacing: tuple[float, float, float],
-    orientation: tuple[str, str, str],
-    anatomy: Sequence[str] = (),
-) -> MaisiMaskQcReceipt:
-    """Raise ``InvalidInputError`` when the label array fails structural QC."""
-
-    receipt = validate_maisi_mask(
-        labels,
-        spacing=spacing,
-        orientation=orientation,
-        anatomy=anatomy,
-    )
-    failed = next(
-        (check for check in receipt.checks if check.verdict is not MaisiMaskQcVerdict.PASS),
-        None,
-    )
-    if failed is None:
-        return receipt
-    raise InvalidInputError(f"MAISI anatomy QC failed at {failed.check_id}: {failed.reason}")
-
-
 def validate_write_and_require_maisi_mask(
     path: Path,
     labels: object,
@@ -709,7 +685,6 @@ __all__ = [
     "MaisiMaskQcCheck",
     "MaisiMaskQcReceipt",
     "MaisiMaskQcVerdict",
-    "require_valid_maisi_mask",
     "validate_maisi_mask",
     "validate_write_and_require_maisi_mask",
 ]

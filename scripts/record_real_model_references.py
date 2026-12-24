@@ -13,7 +13,6 @@ from typing import Protocol, cast
 
 import numpy as np
 import torch
-from medmlx_core.volumes import read_volume
 from monai import __version__ as monai_version
 from monai.apps.generation.maisi.networks.autoencoderkl_maisi import AutoencoderKlMaisi
 from monai.apps.generation.maisi.networks.controlnet_maisi import ControlNetMaisi
@@ -90,7 +89,7 @@ def construct[T: torch.nn.Module](
 
 
 def main() -> None:
-    """Run the source encoder, conditioning and generation graphs with real inputs."""
+    """Run the source conditioning and generation graphs with real inputs."""
     if monai_version != "1.6.0" or not torch.__version__.startswith("2.14."):
         raise ValueError("MONAI 1.6.0 and Torch 2.14 are required")
     raw_ct = os.environ.get("MEDMLX_TEST_CT", "")
@@ -103,39 +102,17 @@ def main() -> None:
     real_mask = cast(RealMaskModule, importlib.import_module("real_mask"))
     from_numpy = cast("Callable[[HostArray], torch.Tensor]", vars(torch)["from_numpy"])
     savez = cast("Callable[..., None]", np.savez_compressed)
-    ct = np.asarray(
-        read_volume(ct_path, role="ct", dtype=None).data,
-        dtype=np.float32,
-    )[100:108, 210:218, 55:63]
     labels = real_mask.real_liver_mask()[None, None]
     out = ROOT / "work/real-reference"
     out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(1)
-    for name in ("vae", "mask_encode", "controlnet", "from_mask"):
+    for name in ("controlnet", "from_mask"):
         with fixture_params.load_fixture(FIXTURES / f"{name}.npz") as source:
             arrays: dict[str, HostArray] = {key: source[key] for key in source.files}
         meta = cast(dict[str, object], json.loads(str(arrays["metadata"])))
         settings = cast(dict[str, object], meta["constructor"])
         with torch.inference_mode():
-            if name == "vae":
-                model = construct(AutoencoderKlMaisi, settings, arrays)
-                image = np.clip(ct / np.float32(1000), -1, 1)[None, None]
-                mu, sigma = model.encode(from_numpy(image.copy()))
-                arrays.update(
-                    {"input.image": image, "output.mu": mu.numpy(), "output.sigma": sigma.numpy()}
-                )
-            elif name == "mask_encode":
-                model = construct(AutoencoderKlMaisi, settings, arrays)
-                image = packed(labels[:, :, :8, :8, :8])
-                mu, sigma = model.encode(image)
-                arrays.update(
-                    {
-                        "input.packed": image.numpy(),
-                        "output.mu": mu.numpy(),
-                        "output.sigma": sigma.numpy(),
-                    }
-                )
-            elif name == "controlnet":
+            if name == "controlnet":
                 model = construct(ControlNetMaisi, settings, arrays)
                 image = packed(labels)
                 down, mid = cast(
