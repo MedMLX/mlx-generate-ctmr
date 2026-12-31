@@ -22,7 +22,9 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 
 | Input | Output |
 | :--- | :--- |
-| Noise, or a CT anatomy mask | Synthetic 3D CT or MRI |
+| MAISI label mask | Synthetic 3D CT |
+| Anatomy selection with size controls or a mask archive | Synthetic 3D CT and labels |
+| Noise and the selected MR modality | Synthetic 3D MRI. Both MR models reject `label_map_path` and anatomy controls. |
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
@@ -171,8 +173,11 @@ Mask generation takes 1000 DDPM steps by default
 | `image` | `synthetic_ct.nii.gz`, float32 HU in [-1000, 1000] |
 | `target_mask` | `synthetic_ct_label.nii.gz`, the conditioning labels |
 | `prepared_mask` | `input_mask_ras.nii.gz`, the conditioning mask in the closest canonical RAS |
-| `mask_qc` | `mask_qc.json`, the structural mask QC record |
-| `generated_mask`, `conditioning_mask` | Paired only: int16 label maps under `stages/mask/` |
+| `mask_qc` | `mask_qc.json` for the generated mask in learned mode or the CT input mask otherwise |
+| `conditioning_mask` | Both paired modes return the int16 label map `stages/mask/conditioning_mask.nii.gz` |
+| `generated_mask` | Only learned mode returns the int16 label map `stages/mask/generated_mask.nii.gz` |
+| `conditioning_mask_qc` | CT input mask report in both paired modes. In archive mode this is the same file as `mask_qc`. |
+| `ct_intensity_qc` | `ct_intensity_qc.json` for the accepted attempt when intensity checks are enabled |
 
 The CT and its labels share the prepared mask's grid.
 

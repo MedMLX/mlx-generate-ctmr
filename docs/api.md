@@ -90,7 +90,7 @@ For CT, each generated image is checked against per-region median HU statistics 
 
 Returns `{"outputs": {role: absolute posix path}, "artifacts": {role: ...}, "details": {...}}`. The details record seeds, shapes, dtypes, timings, peak MLX memory and the upstream and weight pins. Outputs are synthetic and need human review.
 
-`artifacts` describes every output role. All NIfTI files are in `image_physical` space on a generated or reoriented grid, so none sets `grid_of`. `image` is a `synthetic_image` (CT in `HU`; MR has no units). The CT label maps (`target_mask`, `prepared_mask`, `conditioning_mask`, `generated_mask`) are `label_map` artifacts whose labels are the nonzero MAISI values that file contains, named from the MAISI label table. `mask_qc`, `conditioning_mask_qc`, `stage_mask_qc` and `ct_intensity_qc` are `report` JSON receipts.
+`artifacts` describes every output role. All NIfTI files are in `image_physical` space on a generated or reoriented grid, so none sets `grid_of`. `image` is a `synthetic_image` (CT in `HU`; MR has no units). The CT label maps (`target_mask`, `prepared_mask`, `conditioning_mask`, `generated_mask`) are `label_map` artifacts whose labels are the nonzero MAISI values that file contains, named from the MAISI label table. CT returns a `mask_qc` JSON report. Both paired modes also return `conditioning_mask` and `conditioning_mask_qc`. Only learned mode returns `generated_mask`. With intensity checks enabled, `ct_intensity_qc` points to the accepted attempt's JSON report.
 
 **Raises**
 

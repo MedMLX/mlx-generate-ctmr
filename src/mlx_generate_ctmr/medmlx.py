@@ -617,8 +617,10 @@ def run(
     has no units). The CT label maps (``target_mask``, ``prepared_mask``,
     ``conditioning_mask``, ``generated_mask``) are ``label_map`` artifacts whose
     labels are the nonzero MAISI values that file contains, named from the MAISI
-    label table. ``mask_qc``, ``conditioning_mask_qc``, ``stage_mask_qc`` and
-    ``ct_intensity_qc`` are ``report`` JSON receipts.
+    label table. CT returns a ``mask_qc`` JSON report. Both paired modes also
+    return ``conditioning_mask`` and ``conditioning_mask_qc``. Only learned mode
+    returns ``generated_mask``. With intensity checks enabled, ``ct_intensity_qc``
+    points to the accepted attempt's JSON report.
 
     Raises:
         InvalidInputError: If an argument is invalid or an output exists and
