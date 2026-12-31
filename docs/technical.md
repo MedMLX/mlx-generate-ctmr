@@ -6,7 +6,7 @@ decoders cost. The [README](../README.md) covers usage.
 | Topic | Result |
 | --- | --- |
 | [VAE decode windows](#vae-decode-windows) | A latent no larger than the window decodes in one pass |
-| [256³ CT from a mask](#256-ct-from-a-mask) | Decode peak 9.33 → 7.56 GiB, decode time +1.11 s |
+| [256³ CT from a mask](#ct-from-a-mask-at-256-voxels-per-side) | Decode peak 9.33 → 7.56 GiB, decode time +1.11 s |
 | [Paired CT](#paired-ct-learned-mask-decoding) | Mask decode peak 69.5 → 16.7 GiB and 17.7 → 7.2 s |
 | [MRI](#released-mri-measurements) | Whole-run peaks of 7.0 GB (MR-Brain) and 7.5 GB (general MR) |
 
@@ -22,7 +22,7 @@ voxels for CT and 80³ for MR. The 64×64×32 latent of a 256×256×128 CT there
 decodes in one pass, although two of its axes are longer than the window, and a
 256³ CT decodes in four windows.
 
-## 256³ CT from a mask
+## CT from a mask at 256 voxels per side
 
 On an M5 Max, the peak MLX allocation fell from **9.33 to 7.56 GiB** during
 VAE decoding. Median decode time increased by 1.11 s. The released v0.8.1

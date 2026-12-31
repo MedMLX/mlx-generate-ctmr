@@ -37,6 +37,9 @@ give the precision and settings of these measurements.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -243,7 +246,7 @@ with precision_mode("source-fp32"), attention_memory_budget(512 * 1024**2):
 print(result.image.shape, result.affine)  # (1, 1, 128, 128, 128) int16 image
 ```
 
-- The [Python API reference](https://github.com/MedMLX/mlx-generate-ctmr/blob/main/docs/api.md)
+- The [Python API reference](docs/api.md)
   lists the arguments and results of the MR, VAE, UNet, ControlNet and mask functions.
 - `load_network` takes `configuration="ct"`, `"mr"` or `"mr-brain"` and checks parameter
   keys, shapes, finite float32 values and the UNet scale factor.
@@ -254,9 +257,19 @@ print(result.image.shape, result.affine)  # (1, 1, 128, 128, 128) int16 image
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-generate-ctmr-ct`, `mlx-generate-ctmr-mr` and `mlx-generate-ctmr-mr-brain` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `generate` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
-medmlx describe mlx-generate-ctmr-ct
+uv tool install --python 3.13 "medmlx[generate,mcp]>=0.17.0"
+medmlx doctor mlx-generate-ctmr-mr-brain
+medmlx describe mlx-generate-ctmr-mr-brain
+```
+
+The generated T1 volume is `outputs/cli-brain/synthetic_mr_brain.nii.gz`.
+
+```sh
+medmlx run mlx-generate-ctmr-mr-brain modality=mri_t1 seed=0 output_dir=outputs/cli-brain
 ```
 
 ## License
