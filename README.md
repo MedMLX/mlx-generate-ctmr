@@ -229,10 +229,8 @@ with precision_mode("source-fp32"), attention_memory_budget(512 * 1024**2):
 print(result.image.shape, result.affine)  # (1, 1, 128, 128, 128) int16 image
 ```
 
-- Other entry points include `mr.sample_mr_latent_ncdhw`, `unet.denoise_unet_ncdhw`,
-  `controlnet.controlnet_residuals_ncdhw`, `vae.decode_vae_ncdhw`,
-  `from_mask.sample_ct_from_mask_ncdhw`, `mask_ddpm.sample_mask_labels_ncdhw` and
-  `mask_postprocess.postprocess_mask`.
+- The [Python API reference](https://github.com/MedMLX/mlx-generate-ctmr/blob/main/docs/api.md)
+  lists the arguments and results of the MR, VAE, UNet, ControlNet and mask functions.
 - `load_network` takes `configuration="ct"`, `"mr"` or `"mr-brain"` and checks parameter
   keys, shapes, finite float32 values and the UNet scale factor.
 - The two context managers apply to a complete call in the current thread or task, not
