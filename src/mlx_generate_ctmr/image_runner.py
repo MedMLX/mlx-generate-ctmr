@@ -322,7 +322,9 @@ def _execute_image(
     mx = import_mlx()
     vae: dict[str, Array] = {}
     with bounded_cache_limit(mx):
-        mx.reset_peak_memory()
+        from mlx_generate_ctmr.medmlx import reset_peak_memory
+
+        reset_peak_memory(mx)
         try:
             sampled, diffusion_load_s = _sample_owned_image_latent(
                 directory, config, mx, size=size, spacing=spacing, modality=modality,

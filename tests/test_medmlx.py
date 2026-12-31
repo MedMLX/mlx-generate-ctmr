@@ -13,7 +13,7 @@ from _contracts import WeightContract
 from _native_fixture import write_native
 from fixture_parameters import load_fixture
 from medmlx_core import maisi
-from medmlx_core.errors import InvalidInputError
+from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume, write_volume
 from real_mask import real_liver_mask
@@ -102,6 +102,34 @@ def test_invalid_arguments_fail_before_downloading_weights(
         cast("Callable[..., object]", medmlx.run)(model=runner, output_dir=output, **arguments)
 
 
+@pytest.mark.parametrize(
+    ("controls", "field"),
+    [
+        ({"anatomy": ["liver"]}, "mask_database_path"),
+        ({"anatomy": ["liver"], "mask_database_path": "db.json"}, "mask_directory"),
+        ({"anatomy": ["liver"], "mask_generation_num_inference_steps": 5},
+         "mask_generation_num_inference_steps"),
+        ({"anatomy": ["liver"], "mask_weights_path": "mask"}, "mask_weights_path"),
+        ({"label_map_path": "ct.nii", "mask_label_dict_path": "labels"}, "mask_label_dict_path"),
+        ({"anatomy": ["liver"], "anatomy_size": {"liver": 0.3}, "mask_directory": "masks"},
+         "mask_directory"),
+    ],
+)
+def test_ct_mode_conflicts_fail_during_preflight(
+    controls: dict[str, object], field: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import medmlx_core.weights as managed_weights
+
+    def unexpected_download(model_id: str) -> Path:
+        raise AssertionError(f"unexpected download for {model_id}")
+
+    monkeypatch.setattr(managed_weights, "weights_dir", unexpected_download)
+    arguments = {"model": "mlx-generate-ctmr-ct", "output_dir": tmp_path, **controls}
+    for check in (medmlx.validate_arguments, medmlx.run):
+        with pytest.raises(InvalidInputError, match=field):
+            cast("Callable[..., object]", check)(**arguments)
+
+
 def _tiny_catalog(
     module: WeightContract, networks: dict[str, dict[str, HostArray]], flag: str
 ) -> Catalog:
@@ -179,6 +207,36 @@ def test_rejected_mask_shape_leaves_no_outputs(tiny_ct: Path, tmp_path: Path) ->
             label_map_path=mask,
         )
     assert not output.exists() or not any(path.is_file() for path in output.rglob("*"))
+
+
+@pytest.mark.parametrize("intensity_qc", [True, False])
+def test_structural_qc_rejection_does_not_block_corrected_mask(
+    tiny_ct: Path, tmp_path: Path, intensity_qc: bool, metal: MlxRuntime,
+) -> None:
+    labels = np.full((16, 16, 16), 200, dtype=np.int16)
+    labels[9:13, 4:8, :8] = 1
+    labels[10, 5, 0] = 26
+    mask = tmp_path / "input.nii"
+    output = tmp_path / "out"
+    affine = np.diag((1.5, 1.5, 1.5, 1.0))
+    write_volume(mask, labels, affine, dtype=np.int16)
+    with pytest.raises(InvalidInputError, match="tumor_host_containment"):
+        medmlx.run(
+            model="mlx-generate-ctmr-ct", output_dir=output, weights_path=tiny_ct,
+            label_map_path=mask, ct_intensity_qc=intensity_qc,
+        )
+    assert not any(path.is_file() for path in output.rglob("*"))
+    if not intensity_qc:
+        labels[10, 5, 0] = 1
+        write_volume(mask, labels, affine, dtype=np.int16)
+        peaks: list[int] = []
+        with medmlx.observe_memory_resets(lambda: peaks.append(metal.get_peak_memory())):
+            result = medmlx.run(
+                model="mlx-generate-ctmr-ct", output_dir=output, weights_path=tiny_ct,
+                label_map_path=mask, ct_intensity_qc=False, num_inference_steps=2,
+            )
+        assert len(peaks) == 1
+        assert json.loads(Path(result["outputs"]["mask_qc"]).read_text())["valid"]
 
 
 def test_from_mask_end_to_end_on_metal(tiny_ct: Path, tmp_path: Path, metal: MlxRuntime) -> None:
@@ -351,7 +409,25 @@ def test_run_archive_paired_uses_from_mask_options_and_consistent_outputs(
     monkeypatch.setattr(medmlx, "require_weights_dir", fake_require_weights)
     monkeypatch.setattr(medmlx, "load_mask_archive", fake_load_archive)
     monkeypatch.setattr(medmlx, "select_archive_mask", fake_select_archive)
+    output = tmp_path / "run_out"
+
+    def archive_draw() -> medmlx.RunResult[str]:
+        return medmlx.run(
+            model="mlx-generate-ctmr-ct", output_dir=output, weights_path=weights_dir,
+            anatomy=["liver"], num_inference_steps=2, mask_database_path=db_path,
+            mask_directory=tmp_path, ct_intensity_qc=False, seed=5,
+        )
+
+    labels[7, 7, 7] = 23
+    with pytest.raises(ModelExecutionError, match="neighboring lung lobe"):
+        archive_draw()
+    labels[7, 7, 7] = 200
     monkeypatch.setattr(medmlx, "augment_archive_mask", fake_augment)
+    labels[10, 12, 12] = 1
+    with pytest.raises(ModelExecutionError, match="anatomy_structure"):
+        archive_draw()
+    assert not any(path.is_file() for path in output.rglob("*"))
+    labels[10, 12, 12] = 200
     captured: dict[str, object] = {}
 
     def fake_from_mask(**kwargs: object) -> dict[str, object]:
@@ -379,17 +455,10 @@ def test_run_archive_paired_uses_from_mask_options_and_consistent_outputs(
         }
 
     monkeypatch.setattr(medmlx, "_run_from_mask", fake_from_mask)
-    result = medmlx.run(
-        model="mlx-generate-ctmr-ct",
-        output_dir=tmp_path / "run_out",
-        weights_path=weights_dir,
-        anatomy=["liver"],
-        num_inference_steps=2,
-        mask_database_path=db_path,
-        mask_directory=tmp_path,
-        ct_intensity_qc=False,
-        seed=5,
-    )
+    result = archive_draw()
+    options = cast(dict[str, object], result["details"]["options"])
+    assert options["mask_generation_num_inference_steps"] is None
+
     class _ModeOption(Protocol):
         generation_mode: str
 

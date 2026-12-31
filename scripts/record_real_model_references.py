@@ -90,8 +90,8 @@ def construct[T: torch.nn.Module](
 
 def main() -> None:
     """Run the source conditioning and generation graphs with real inputs."""
-    if monai_version != "1.6.0" or not torch.__version__.startswith("2.14."):
-        raise ValueError("MONAI 1.6.0 and Torch 2.14 are required")
+    if monai_version != "1.6.1" or not torch.__version__.startswith("2.13."):
+        raise ValueError("MONAI 1.6.1 and Torch 2.13 are required")
     raw_ct = os.environ.get("MEDMLX_TEST_CT", "")
     ct_path = Path(raw_ct) if raw_ct else None
     if ct_path is None or not ct_path.is_file():

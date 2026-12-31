@@ -166,8 +166,7 @@ MRA output is of low quality.
   filters the candidates. Selected masks go through the upstream augmentation routes.
 
 Paired grids are 256×256×256 (the default) or 256×256×128, at 1.5 mm by default.
-Mask generation takes 1000 DDPM steps by default
-(`mask_generation_num_inference_steps`).
+Only learned masks use `mask_generation_num_inference_steps` (1000 DDPM steps by default).
 
 **CT intensity QC** is on by default.
 
@@ -181,10 +180,10 @@ Mask generation takes 1000 DDPM steps by default
 | Role | File |
 | --- | --- |
 | `image` | `synthetic_ct.nii.gz`, float32 HU in [-1000, 1000] |
-| `target_mask` | `synthetic_ct_label.nii.gz`, the conditioning labels |
-| `prepared_mask` | `input_mask_ras.nii.gz`, the conditioning mask in the closest canonical RAS |
+| `target_mask` | `synthetic_ct_label.nii.gz`. From-mask uses the conditioning labels after filling body holes. Paired runs keep the requested anatomy and fold other anatomy into body label 200. |
+| `prepared_mask` | `input_mask_ras.nii.gz`, the input in canonical RAS before any hole filling |
 | `mask_qc` | `mask_qc.json` for the generated mask in learned mode or the CT input mask otherwise |
-| `conditioning_mask` | Both paired modes return the int16 label map `stages/mask/conditioning_mask.nii.gz` |
+| `conditioning_mask` | Both paired modes condition the CT on the full int16 label map `stages/mask/conditioning_mask.nii.gz` |
 | `generated_mask` | Only learned mode returns the int16 label map `stages/mask/generated_mask.nii.gz` |
 | `conditioning_mask_qc` | CT input mask report in both paired modes. In archive mode this is the same file as `mask_qc`. |
 | `ct_intensity_qc` | `ct_intensity_qc.json` for the accepted attempt when intensity checks are enabled |

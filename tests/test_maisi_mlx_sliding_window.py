@@ -11,6 +11,7 @@ import torch
 from _torch import from_numpy
 from medmlx_core.ops import as_fp32
 from monai.inferers.inferer import SlidingWindowInferer
+from tolerances import VAE_ATOL, VAE_RTOL
 
 from mlx_generate_ctmr import decode
 from mlx_generate_ctmr._arrays import as_numpy
@@ -19,7 +20,6 @@ from mlx_generate_ctmr.decode import (
     Z_SCALE,
     sliding_window_ncdhw,
 )
-from mlx_generate_ctmr.maisi_mlx_feasibility import VAE_ATOL, VAE_RTOL
 from mlx_generate_ctmr.maisi_mlx_from_mask import PRODUCTION_VAE_CONSTRUCTOR
 
 if TYPE_CHECKING:

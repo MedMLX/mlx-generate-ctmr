@@ -315,7 +315,7 @@ def test_unet_fits_single_slab_and_disable_env_attention(
 def test_slabbed_vae_resblock_chunk_aligned_partials_and_eligibility_guard(
     metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Chunk-aligned planes use group_norm_affine_from_partials and respect the size guard."""
+    """Chunk-aligned slabs match the full volume bit for bit and respect the size guard."""
     from medmlx_core.nax_conv import nax_available
 
     from mlx_generate_ctmr import fast_fp32

@@ -16,6 +16,7 @@ from monai.apps.generation.maisi.networks.diffusion_model_unet_maisi import (
 from monai.networks.schedulers.rectified_flow import RFlowScheduler
 
 from mlx_generate_ctmr._arrays import as_numpy
+from mlx_generate_ctmr.image import sample_image_latent_ncdhw
 from mlx_generate_ctmr.maisi_mlx_from_mask import PRODUCTION_UNET_CONSTRUCTOR
 from mlx_generate_ctmr.mr import mr_timesteps, sample_mr_latent_ncdhw
 
@@ -89,6 +90,12 @@ def test_mr_cfg_trajectory_matches_pinned_monai_forward_and_scheduler(mx: MlxRun
             ).chunk(2)
             velocity = unconditional + 2.0 * (conditional - unconditional)
             hidden, _ = cast(RFlowStep, scheduler.step)(velocity, timestep, hidden, next_timestep)
+    actual = sample_image_latent_ncdhw(
+        (32, 32, 32), (0.94, 0.94, 1.36), configuration="mr", modality=9,
+        unet_weights=weights, unet_constructor=constructor, scale_factor=1.0,
+        guidance_scale=2.0, latent=mx.array(noise), num_inference_steps=2, mx=mx,
+    ).latent
+    np.testing.assert_allclose(as_numpy(actual), hidden.numpy(), rtol=1e-4, atol=1e-5)
     actual = sample_mr_latent_ncdhw(
         mx.array(noise),
         weights,

@@ -3,7 +3,7 @@ tumor mask configured via `MEDMLX_TEST_CT`, `MEDMLX_TEST_MASK`, and
 `MEDMLX_TEST_TUMOR` (and skip when unset). Image-derived reference
 arrays are written to `work/real-reference`, outside Git.
 
-Run `scripts/record_real_model_references.py` with MONAI 1.6.0, Torch 2.14,
+Run `scripts/record_real_model_references.py` with MONAI 1.6.1, Torch 2.13,
 and the project test dependencies. Run `scripts/record_ct_qc_reference.py` and
 `scripts/record_archive_augmentation_reference.py` with `--source` pointing to
 the NV-Generate-CTMR checkout at revision

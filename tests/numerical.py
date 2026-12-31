@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
+from tolerances import VAE_ATOL, VAE_RTOL
 
 from mlx_generate_ctmr._arrays import NumericArray
-from mlx_generate_ctmr.maisi_mlx_feasibility import VAE_ATOL, VAE_RTOL
 
 
 def assert_mr_intensity_parity(actual: NumericArray, reference_decoded: NumericArray):

@@ -117,6 +117,19 @@ class MaisiMaskQcReceipt:
         object.__setattr__(self, "label_counts", MappingProxyType(dict(self.label_counts)))
         object.__setattr__(self, "limitations", tuple(self.limitations))
 
+    def require_valid(self) -> None:
+        """Raise for the first failed or unresolved structural check."""
+        for check in self.checks:
+            if check.verdict is not MaisiMaskQcVerdict.PASS:
+                raise InvalidInputError(
+                    f"MAISI anatomy QC failed at {check.check_id}: {check.reason}"
+                )
+
+    def write(self, staged: Path) -> None:
+        """Write this receipt alongside the masks in a staged publication."""
+        serialized = json.dumps(self.to_payload(), indent=2, sort_keys=True, allow_nan=False)
+        staged.write_text(serialized + "\n", encoding="utf-8")
+
     def to_payload(self) -> QcReceiptPayload:
         """Serialize mask quality decisions, checks, and limitations."""
         return {
@@ -219,14 +232,8 @@ def validate_write_and_require_maisi_mask(
         orientation=orientation,
         anatomy=anatomy,
     )
-    serialized = json.dumps(receipt.to_payload(), indent=2, sort_keys=True, allow_nan=False) + "\n"
-    publish({path: lambda staged: staged.write_text(serialized, encoding="utf-8")})
-    failed = next(
-        (check for check in receipt.checks if check.verdict is not MaisiMaskQcVerdict.PASS),
-        None,
-    )
-    if failed is not None:
-        raise InvalidInputError(f"MAISI anatomy QC failed at {failed.check_id}: {failed.reason}")
+    publish({path: receipt.write})
+    receipt.require_valid()
     return receipt
 
 

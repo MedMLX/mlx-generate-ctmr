@@ -10,11 +10,11 @@ import torch
 from golden_fixtures import seed_torch
 from medmlx_core.ops import as_fp32, split_conv_transpose3d_ncdhw
 from monai.networks.nets.diffusion_model_unet import SpatialTransformer
+from tolerances import ATTENTION_ATOL, ATTENTION_RTOL
 
 from mlx_generate_ctmr import fast_fp32
 from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.attention import spatial_transformer_ncdhw
-from mlx_generate_ctmr.maisi_mlx_feasibility import ATTENTION_ATOL, ATTENTION_RTOL
 from mlx_generate_ctmr.vae import vae_upsample_ncdhw
 
 if TYPE_CHECKING:

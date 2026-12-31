@@ -17,11 +17,11 @@ from medmlx_core.errors import InvalidInputError
 from medmlx_core.layout import require_ncdhw
 from numpy.typing import NDArray
 
+from mlx_generate_ctmr.image import guided_velocity
 from mlx_generate_ctmr.maisi_mlx_from_mask import (
     PRODUCTION_UNET_CONSTRUCTOR,
 )
-from mlx_generate_ctmr.rflow import set_timesteps_rflow, step_rflow
-from mlx_generate_ctmr.unet import denoise_unet_ncdhw
+from mlx_generate_ctmr.rflow import sample_rflow, set_timesteps_rflow
 
 
 def mr_timesteps(*, latent_numel: int, num_inference_steps: int = 30) -> NDArray[np.float32]:
@@ -86,30 +86,16 @@ def sample_mr_latent_ncdhw(
     if not math.isfinite(guidance_scale) or guidance_scale <= 0:
         raise InvalidInputError("MRI classifier-free guidance must be finite and positive")
     spacing = mr_spacing_tensor_ncdhw(spacing_mm, mx=mx)
-    # Upstream duplicates spacing and time for both branches, changing only the class.
-    spacing = mx.concatenate([spacing, spacing], axis=0)
-    labels = mx.array([modality_code, 0], dtype=mx.int32)
+    labels = mx.array([modality_code], dtype=mx.int32)
     timesteps = mr_timesteps(
         num_inference_steps=num_inference_steps,
         latent_numel=math.prod(int(size) for size in latent.shape[2:]),
     )
-    next_timesteps = np.concatenate((timesteps[1:], np.zeros(1, dtype=np.float32)))
-    hidden = latent.astype(mx.float32)
-    for timestep, next_timestep in zip(timesteps.tolist(), next_timesteps.tolist(), strict=True):
-        batch = mx.concatenate([hidden, hidden], axis=0)
-        times = mx.full((2,), float(timestep), dtype=mx.float32)
-        _, predictions = denoise_unet_ncdhw(
-            batch,
-            times,
-            labels,
-            spacing,
-            weights,
-            constructor=constructor,
-            mx=mx,
+
+    def velocity(state: Array, timestep: float) -> Array:
+        return guided_velocity(
+            state, timestep, class_labels=labels, spacing=spacing, weights=weights,
+            constructor=constructor, mx=mx, guidance_scale=guidance_scale,
         )
-        conditioned, unconditioned = mx.split(predictions, 2, axis=0)
-        velocity = unconditioned + guidance_scale * (conditioned - unconditioned)
-        hidden, _, _ = step_rflow(hidden, velocity, float(timestep), float(next_timestep))
-        # Materialize each completed step so the lazy graph does not retain the whole trajectory.
-        mx.eval(hidden)
-    return hidden
+
+    return sample_rflow(latent.astype(mx.float32), velocity, timesteps, mx=mx)

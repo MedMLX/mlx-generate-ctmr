@@ -77,7 +77,7 @@ For CT, each generated image is checked against per-region median HU statistics 
 - `mask_directory`: Directory containing the candidate masks for archive-based paired CT.
 - `seed`: Nonnegative root seed; paired CT derives separate mask and CT seeds.
 - `num_inference_steps`: Image-generation steps, 1..1000; None uses the default.
-- `mask_generation_num_inference_steps`: Mask-generation steps, 1..1000; not accepted for CT from-mask or MR.
+- `mask_generation_num_inference_steps`: Learned paired CT mask steps, 1..1000. Requires `anatomy_size`.
 - `sliding_window_size`: Three positive multiples of 16 for latent decoding, or None for the configuration default.
 - `sliding_window_overlap`: Decoder window overlap in [0, 1), or None for the default.
 - `autoencoder_tp_num_splits`: Decoder split count 1, 2, 4, 8 or 16, or None for default.

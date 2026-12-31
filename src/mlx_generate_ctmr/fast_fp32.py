@@ -5,7 +5,7 @@ native kernels ported from lesiondiffusion-mlx, and adds fused residual and
 attention blocks that callers select with ``arithmetic is fast_fp32``:
 
 * 3x3x3 convolutions run as implicit GEMMs on the M5 neural accelerators
-  (``medmlx_core.nax_conv``) in its exact split-FP16 mode: FP32 accumulation
+  (``medmlx_core.nax_conv``) in its split-FP16 mode: FP32 accumulation
   with about ``2^-22`` relative product error, not TF32. A preceding group norm
   and SiLU are applied while packing the input, the residual block's time
   embedding is a per-batch bias, and the skip path is added to the FP32 sum
@@ -160,7 +160,7 @@ def prepare_unet_weights(
 
     Packing inside the compiled function repeats the FP16 conversion at each
     timestep. Under ``half=True`` the final output head and ControlNet mask
-    conditioning encoder stay in exact split-FP16 mode so embeddings and
+    conditioning encoder stay in split-FP16 mode so embeddings and
     predicted velocities/noise remain FP32. Evaluate one filter at a time to
     release its temporaries.
     """
