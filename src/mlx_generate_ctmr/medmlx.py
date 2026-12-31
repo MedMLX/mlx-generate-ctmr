@@ -15,7 +15,6 @@ research data, not for clinical use.
 from __future__ import annotations
 
 import hashlib
-import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -324,7 +323,9 @@ def validate_arguments(
             autoencoder_tp_num_splits=autoencoder_tp_num_splits,
         )
         return
-    _validate_mr_options(
+    _check_mr_request(
+        configuration=configuration,
+        modality=modality,
         guidance_scale=guidance_scale,
         guidance_execution=guidance_execution,
         label_map_path=label_map_path,
@@ -422,8 +423,10 @@ def _check_mr_mode_controls(
         raise InvalidInputError("MR configurations require generation_mode='image'")
 
 
-def _validate_mr_options(
+def _check_mr_request(
     *,
+    configuration: ConfigurationName,
+    modality: str | int | None,
     guidance_scale: float | None,
     guidance_execution: str,
     label_map_path: _PathArg | None,
@@ -444,8 +447,10 @@ def _validate_mr_options(
     sliding_window_size: Sequence[int] | None,
     sliding_window_overlap: float | None,
     autoencoder_tp_num_splits: int | None,
-) -> None:
-    """Validate pure MR and MR-Brain options without touching files or MLX."""
+) -> ImageRequest:
+    """Validate MR and MR-Brain options without touching files or MLX."""
+    from mlx_generate_ctmr.image_runner import check_image_request
+
     _check_mr_mode_controls(
         label_map_path=label_map_path,
         anatomy=anatomy,
@@ -459,71 +464,19 @@ def _validate_mr_options(
         mask_directory=mask_directory,
         mask_generation_num_inference_steps=mask_generation_num_inference_steps,
     )
-    if guidance_execution not in {"batched", "sequential"}:
-        raise InvalidInputError("guidance_execution must be 'batched' or 'sequential'")
-    if guidance_scale is not None:
-        if isinstance(cast(object, guidance_scale), bool) or not isinstance(
-            cast(object, guidance_scale), int | float
-        ):
-            raise InvalidInputError("guidance_scale must be a number")
-        scale = float(guidance_scale)
-        if not math.isfinite(scale) or scale < 0.0:
-            raise InvalidInputError("guidance_scale must be a non-negative finite number")
-    if type(seed) is not int or seed < 0:
-        raise InvalidInputError("NV-Generate seed must be a non-negative integer")
-    if num_inference_steps is not None and (
-        type(num_inference_steps) is not int or not 1 <= num_inference_steps <= 1000
-    ):
-        raise InvalidInputError("NV-Generate num_inference_steps must be in 1..1000")
-    if autoencoder_tp_num_splits is not None and (
-        type(autoencoder_tp_num_splits) is not int
-        or autoencoder_tp_num_splits not in {1, 2, 4, 8, 16}
-    ):
-        raise InvalidInputError("NV-Generate autoencoder_tp_num_splits must be 1, 2, 4, 8, or 16")
-    if sliding_window_size is not None:
-        if isinstance(cast(object, sliding_window_size), str | bytes) or not isinstance(
-            cast(object, sliding_window_size), Sequence
-        ):
-            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
-        values = tuple(sliding_window_size)
-        if len(values) != 3 or any(type(value) is not int for value in values):
-            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
-        if any(value <= 0 or value % 16 != 0 for value in values):
-            raise InvalidInputError(
-                "NV-Generate sliding-window dimensions must be positive multiples of 16"
-            )
-    if sliding_window_overlap is not None:
-        if isinstance(cast(object, sliding_window_overlap), bool) or not isinstance(
-            cast(object, sliding_window_overlap), int | float
-        ):
-            raise InvalidInputError("NV-Generate sliding_window_overlap must be a number")
-        overlap = float(sliding_window_overlap)
-        if not 0.0 <= overlap < 1.0:
-            raise InvalidInputError(
-                "NV-Generate sliding_window_overlap must be at least 0 and less than 1"
-            )
-    if output_size is not None:
-        if isinstance(cast(object, output_size), str | bytes) or not isinstance(
-            cast(object, output_size), Sequence
-        ):
-            raise InvalidInputError("output_size must be three positive integers")
-        shape = tuple(output_size)
-        if len(shape) != 3 or any(type(value) is not int or value <= 0 for value in shape):
-            raise InvalidInputError("output_size must be three positive integers")
-    if spacing_mm is not None:
-        if isinstance(cast(object, spacing_mm), str | bytes) or not isinstance(
-            cast(object, spacing_mm), Sequence
-        ):
-            raise InvalidInputError("spacing_mm must be three positive finite numbers")
-        spacing = tuple(spacing_mm)
-        if len(spacing) != 3 or any(
-            isinstance(cast(object, value), bool)
-            or not isinstance(cast(object, value), int | float)
-            or not math.isfinite(float(value))
-            or float(value) <= 0.0
-            for value in spacing
-        ):
-            raise InvalidInputError("spacing_mm must be three positive finite numbers")
+    return check_image_request(
+        configuration=configuration,
+        modality=modality,
+        output_size=output_size,
+        spacing_mm=spacing_mm,
+        guidance_scale=guidance_scale,
+        guidance_execution=guidance_execution,
+        seed=seed,
+        num_inference_steps=num_inference_steps,
+        sliding_window_size=sliding_window_size,
+        sliding_window_overlap=sliding_window_overlap,
+        autoencoder_tp_num_splits=autoencoder_tp_num_splits,
+    )
 
 
 def run(
@@ -734,9 +687,13 @@ def run(
         )
         request = (options, resolved_mask)
     else:
-        from mlx_generate_ctmr.image_runner import check_image_request
+        from mlx_generate_ctmr.image_runner import image_destination
 
-        _check_mr_mode_controls(
+        request = _check_mr_request(
+            configuration=configuration,
+            modality=modality,
+            guidance_scale=guidance_scale,
+            guidance_execution=guidance_execution,
             label_map_path=label_map_path,
             anatomy=anatomy,
             anatomy_size=anatomy_size,
@@ -747,22 +704,17 @@ def run(
             body_regions=body_regions,
             mask_database_path=mask_database_path,
             mask_directory=mask_directory,
-            mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-        )
-        request = check_image_request(
-            output_dir=output,
-            configuration=configuration,
-            modality=modality,
             output_size=output_size,
             spacing_mm=spacing_mm,
-            guidance_scale=guidance_scale,
-            guidance_execution=guidance_execution,
             seed=seed,
             num_inference_steps=num_inference_steps,
+            mask_generation_num_inference_steps=mask_generation_num_inference_steps,
             sliding_window_size=sliding_window_size,
             sliding_window_overlap=sliding_window_overlap,
             autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-            overwrite=overwrite,
+        )
+        refuse_existing(
+            output, {"image": image_destination(output, configuration)}, overwrite=overwrite
         )
 
     from medmlx_core.weights import model_folder, weights_revision
@@ -889,7 +841,7 @@ def _run_once(
     if not isinstance(request, tuple):
         from mlx_generate_ctmr.image_runner import run_image
 
-        return run_image(request, weights_path=weights_path)
+        return run_image(request, output=output_dir, weights_path=weights_path)
     output = output_dir.resolve()
     validated, resolved_mask = request
     options = replace(validated, seed=seed)
@@ -1538,7 +1490,7 @@ def parse_options(
     sliding_window_overlap: float | None,
     autoencoder_tp_num_splits: int | None,
 ) -> _Options:
-    """Validate the CT-mode options and return them normalized.
+    """Validate the generation options and return them normalized.
 
     Anatomy names are resolved to canonical MAISI names; ``anatomy_size`` maps names
     to scales (see ``NvGenerateAnatomySize``). Step counts are 1..1000,
@@ -1582,7 +1534,7 @@ def parse_options(
     if controlled and not set(controlled).issubset(normalized):
         raise InvalidInputError("NV-Generate-CT anatomy must include every anatomy-size target")
     if isinstance(cast(object, seed), bool) or not isinstance(cast(object, seed), int) or seed < 0:
-        raise InvalidInputError("NV-Generate-CT seed must be a non-negative integer")
+        raise InvalidInputError("NV-Generate seed must be a non-negative integer")
     for field, value in (
         ("num_inference_steps", num_inference_steps),
         ("mask_generation_num_inference_steps", mask_generation_num_inference_steps),
@@ -1591,11 +1543,11 @@ def parse_options(
         if value is not None and (
             isinstance(cast(object, value), bool) or not isinstance(cast(object, value), int)
         ):
-            raise InvalidInputError(f"NV-Generate-CT {field} must be an integer")
+            raise InvalidInputError(f"NV-Generate {field} must be an integer")
         if value is not None and value <= 0:
-            raise InvalidInputError(f"NV-Generate-CT {field} must be positive")
+            raise InvalidInputError(f"NV-Generate {field} must be positive")
     if num_inference_steps is not None and num_inference_steps > 1000:
-        raise InvalidInputError("NV-Generate-CT num_inference_steps must be in 1..1000")
+        raise InvalidInputError("NV-Generate num_inference_steps must be in 1..1000")
     if (
         mask_generation_num_inference_steps is not None
         and mask_generation_num_inference_steps > 1000
@@ -1605,19 +1557,26 @@ def parse_options(
         )
     if autoencoder_tp_num_splits not in {None, 1, 2, 4, 8, 16}:
         raise InvalidInputError(
-            "NV-Generate-CT autoencoder_tp_num_splits must be 1, 2, 4, 8, or 16"
+            "NV-Generate autoencoder_tp_num_splits must be 1, 2, 4, 8, or 16"
         )
     window: tuple[int, int, int] | None = None
     if sliding_window_size is not None:
-        values = tuple(sliding_window_size)
+        if isinstance(sliding_window_size, bytes):
+            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
+        try:
+            values = tuple(sliding_window_size)
+        except TypeError as exc:
+            raise InvalidInputError(
+                "NV-Generate sliding_window_size must be three integers"
+            ) from exc
         if len(values) != 3 or any(
             isinstance(cast(object, value), bool) or not isinstance(cast(object, value), int)
             for value in values
         ):
-            raise InvalidInputError("NV-Generate-CT sliding_window_size must be three integers")
+            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
         if any(value <= 0 or value % 16 for value in values):
             raise InvalidInputError(
-                "NV-Generate-CT sliding-window dimensions must be positive multiples of 16"
+                "NV-Generate sliding-window dimensions must be positive multiples of 16"
             )
         window = (values[0], values[1], values[2])
     overlap: float | None = None
@@ -1625,11 +1584,11 @@ def parse_options(
         if isinstance(cast(object, sliding_window_overlap), bool) or not isinstance(
             cast(object, sliding_window_overlap), int | float
         ):
-            raise InvalidInputError("NV-Generate-CT sliding_window_overlap must be a number")
+            raise InvalidInputError("NV-Generate sliding_window_overlap must be a number")
         overlap = float(sliding_window_overlap)
         if not 0.0 <= overlap < 1.0:
             raise InvalidInputError(
-                "NV-Generate-CT sliding_window_overlap must be at least 0 and less than 1"
+                "NV-Generate sliding_window_overlap must be at least 0 and less than 1"
             )
     if generation_mode == "from_mask":
         if normalized or sizes:
