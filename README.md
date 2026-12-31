@@ -24,7 +24,7 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 | :--- | :--- |
 | MAISI label mask | Synthetic 3D CT |
 | Anatomy selection with size controls or a mask archive | Synthetic 3D CT and labels |
-| Noise and the selected MR modality | Synthetic 3D MRI. Both MR models reject `label_map_path` and anatomy controls. |
+| Noise and the selected MR modality | Synthetic 3D MRI |
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
@@ -45,6 +45,13 @@ uv pip install "mlx-generate-ctmr>=0.10.0"
 
 ## Run
 
+Both MRI models generate images from noise. They reject segmentation masks and
+anatomy controls. Only `mlx-generate-ctmr-ct` accepts a MAISI mask as `label_map_path`.
+
+For MRI, `run` requires only `model` and `output_dir`. Choose `mlx-generate-ctmr-mr`
+for general MRI or `mlx-generate-ctmr-mr-brain` for brain MRI. The example below
+shows the default T1 contrast and seed explicitly.
+
 ```python
 from mlx_generate_ctmr import run
 
@@ -56,6 +63,9 @@ result = run(
 )
 print(result["outputs"])
 ```
+
+`run` returns a `RunResult[str]` dictionary. Here, `result["outputs"]["image"]` is the
+absolute path string for the 3D int16 NIfTI file `out/synthetic_mr_brain.nii.gz`.
 
 The selected configuration's weights download from `MedMLX/mlx-generate-ctmr` on first
 use; `medmlx setup mlx-generate-ctmr-mr-brain` downloads them ahead of time. For local
