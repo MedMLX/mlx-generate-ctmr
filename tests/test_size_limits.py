@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
+from medmlx_core.errors import InvalidInputError
 
 from mlx_generate_ctmr import attention
 from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.attention import spatial_attention_ncdhw
 from mlx_generate_ctmr.attention_budget import device_query_chunk_size
+from mlx_generate_ctmr.medmlx import run, validate_arguments
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -32,8 +36,29 @@ def test_mr_geometry_accepts_sizes_above_the_old_cap() -> None:
 
     size, _ = _geometry(cast(ModelConfiguration, _Config()), (768, 512, 640), None)
     assert size == (768, 512, 640)
-    with pytest.raises(Exception, match="multiples of 32"):
-        _geometry(cast(ModelConfiguration, _Config()), (100, 64, 64), None)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"output_size": (100, 64, 64)}, "multiples of 32"),
+        ({"output_size": 64}, "three values"),
+        ({"output_size": b"@@@"}, "three values"),
+        ({"sliding_window_size": b"@@@"}, "three integers"),
+        ({"autoencoder_tp_num_splits": True}, "must be an integer"),
+        ({"spacing_mm": (700.0, 1.0, 1.0)}, "FP16-scalable"),
+        ({"autoencoder_tp_num_splits": 16, "output_size": (64, 64, 64)}, "cannot safely use"),
+    ],
+)
+def test_mr_preflight_and_run_refuse_the_same_options(
+    options: dict[str, object], message: str, tmp_path: Path
+) -> None:
+    """The argument check refuses what the run refuses, before weights are downloaded."""
+    arguments = {"model": "mlx-generate-ctmr-mr", "modality": "mri", **options}
+    with pytest.raises(InvalidInputError, match=message):
+        cast("Callable[..., None]", validate_arguments)(**arguments)
+    with pytest.raises(InvalidInputError, match=message):
+        cast("Callable[..., object]", run)(output_dir=tmp_path / "out", **arguments)
 
 
 def _weights(channels: int, mx: MlxRuntime) -> dict[str, Array]:

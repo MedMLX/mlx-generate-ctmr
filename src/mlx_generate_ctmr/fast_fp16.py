@@ -12,7 +12,7 @@ and final UNet/VAE output heads remain in FP32 for numerical stability.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,33 +42,9 @@ from mlx_generate_ctmr.source_vae import (
 )
 
 
-def unet_fits_single_slab(
-    *,
-    batch: int,
-    spatial: tuple[int, int, int],
-    in_channels: int,
-    channels: Sequence[int],
-    has_decoder: bool = True,
-) -> bool:
-    """Whether every UNet/ControlNet 1-MMA FP16 NAX conv fits in one slab (compile-safe)."""
-    return fast_fp32.unet_fits_single_slab(
-        batch=batch,
-        spatial=spatial,
-        in_channels=in_channels,
-        channels=channels,
-        has_decoder=has_decoder,
-        exact=False,
-    )
-
-
 def prepare_unet_weights(weights: Mapping[str, Array], mx: MlxRuntime) -> None:
     """Pre-pack 3x3x3 filters in FP16 for 1-MMA NAX (keeping out head and cond encoder FP32)."""
     fast_fp32.prepare_unet_weights(weights, mx, half=True)
-
-
-def drop_packed_weights(weights: Iterable[Array]) -> None:
-    """Forget cached packed weights for ``weights``."""
-    fast_fp32.drop_packed_weights(weights)
 
 
 def linear(array: Array, weight: Array, bias: Array | None, mx: MlxRuntime) -> Array:

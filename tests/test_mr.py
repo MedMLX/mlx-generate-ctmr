@@ -19,13 +19,13 @@ from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume
 from numerical import assert_mr_intensity_parity
 from safetensors.numpy import load_file, save_file
+from tolerances import UNET_ATOL, UNET_RTOL, VAE_ATOL, VAE_RTOL
 
 from mlx_generate_ctmr import condition, image, image_runner, medmlx, rflow, weights
 from mlx_generate_ctmr._arrays import NumericArray, RealArray, as_numpy
 from mlx_generate_ctmr._records import Catalog, NetworkInventory, TensorSpec
 from mlx_generate_ctmr.configurations import Configuration, get_configuration
 from mlx_generate_ctmr.maisi_mlx_common import PINNED_MONAI_REVISION, PINNED_NV_GENERATE_REVISION
-from mlx_generate_ctmr.maisi_mlx_feasibility import UNET_ATOL, UNET_RTOL, VAE_ATOL, VAE_RTOL
 from mlx_generate_ctmr.maisi_mlx_weights import classify_torch_layout, load_catalog
 
 if TYPE_CHECKING:

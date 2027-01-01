@@ -15,10 +15,10 @@ from monai.networks.nets.diffusion_model_unet import (
     DiffusionUNetResnetBlock,
     get_timestep_embedding,
 )
+from tolerances import RESIDUAL_ATOL, RESIDUAL_RTOL
 
 from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.embed import sinusoidal_timestep_embedding
-from mlx_generate_ctmr.maisi_mlx_feasibility import RESIDUAL_ATOL, RESIDUAL_RTOL
 from mlx_generate_ctmr.residual import residual_block_ncdhw
 
 if TYPE_CHECKING:

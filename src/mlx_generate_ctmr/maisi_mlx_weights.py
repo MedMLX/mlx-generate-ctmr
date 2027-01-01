@@ -10,19 +10,7 @@ from typing import Final
 from mlx_generate_ctmr._records import Catalog
 from mlx_generate_ctmr.configurations import Configuration, get_configuration
 from mlx_generate_ctmr.maisi_mlx_common import DESTINATION_DTYPE as DESTINATION_DTYPE
-from mlx_generate_ctmr.maisi_mlx_common import IDENTITY_WEIGHT_LAYOUTS as IDENTITY_WEIGHT_LAYOUTS
 from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_CONV3D_W as LAYOUT_CONV3D_W
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_EMBED_W as LAYOUT_EMBED_W
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_GN_AFFINE as LAYOUT_GN_AFFINE
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_LINEAR_W as LAYOUT_LINEAR_W
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_VECTOR as LAYOUT_VECTOR
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_MONAI_REVISION as PINNED_MONAI_REVISION
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_MONAI_VERSION as PINNED_MONAI_VERSION
-from mlx_generate_ctmr.maisi_mlx_common import (
-    PINNED_NV_GENERATE_REVISION as PINNED_NV_GENERATE_REVISION,
-)
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_WEIGHTS_REPO as PINNED_WEIGHTS_REPO
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_WEIGHTS_REVISION as PINNED_WEIGHTS_REVISION
 from mlx_generate_ctmr.maisi_mlx_common import (
     classify_torch_layout as _classify_torch_layout,
 )
@@ -32,7 +20,6 @@ from mlx_generate_ctmr.maisi_mlx_common import (
 from mlx_generate_ctmr.maisi_mlx_common import (
     mlx_shape_for as _mlx_shape_for,
 )
-from mlx_generate_ctmr.maisi_mlx_common import parameter_count_of as parameter_count_of
 from mlx_generate_ctmr.maisi_mlx_common import source_pins as source_pins
 from mlx_generate_ctmr.maisi_mlx_common import validate_catalog as _validate_catalog
 

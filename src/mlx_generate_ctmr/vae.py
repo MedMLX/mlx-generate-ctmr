@@ -1,4 +1,4 @@
-"""MLX port of the MAISI image VAE (``AutoencoderKlMaisi``): decode and encode.
+"""MLX port of the MAISI image VAE (``AutoencoderKlMaisi``), decoder only.
 
 Tensors are NCDHW float32 and weights keep their Torch layouts. The production
 decoder upsamples each spatial axis by 4. No MLX import at module load.
@@ -23,14 +23,11 @@ from medmlx_core.layout import (
     to_ndhwc,
 )
 from medmlx_core.ops import (
-    group_norm_ncdhw,
-    pad_spatial_trailing_ncdhw,
     split_conv3d_ncdhw,
     split_conv_transpose3d_ncdhw,
 )
 
 from mlx_generate_ctmr import fast_fp16, fast_fp32
-from mlx_generate_ctmr.precision import is_fast_precision
 from mlx_generate_ctmr.unet import bool_sequence, int_sequence
 
 
@@ -76,42 +73,6 @@ def decode_vae_ncdhw(
         else mx.compile(_decode_blocks)(post_quant)
     )
     return post_quant, decoded
-
-
-def encode_vae_ncdhw(
-    image: Array,
-    weights: Mapping[str, Array],
-    *,
-    constructor: VaeConstructor,
-    mx: MlxRuntime,
-) -> tuple[Array, Array]:
-    """Encode an image: encoder then ``quant_conv_{mu,log_sigma}``.
-
-    ``image`` is ``(N, in_channels, D, H, W)``. Returns ``(z_mu, z_sigma)``, each
-    ``(N, latent_channels, D/s, H/s, W/s)`` for axes divisible by
-    ``s = 2 ** (len(num_channels) - 1)`` (4 for production), with
-    ``z_sigma = exp(log_var / 2)``
-    after clamping ``log_var`` to [-30, 20]. Partitioned encoders require at least
-    three final latent voxels per split along ``dim_split``; smaller chunks cannot
-    retain the pinned splitter's convolution overlap and raise ``ValueError``.
-    """
-
-    require_ncdhw(image, name="vae image")
-    _refuse_unsupported(constructor)
-    hidden = _run_encoder(image, weights, constructor=constructor, mx=mx)
-    z_mu = _conv(hidden, weights, "quant_conv_mu", padding=0, mx=mx, num_splits=1, dim_split=1)
-    z_log_var = _conv(
-        hidden,
-        weights,
-        "quant_conv_log_sigma",
-        padding=0,
-        mx=mx,
-        num_splits=1,
-        dim_split=1,
-    )
-    z_log_var = mx.clip(z_log_var, -30.0, 20.0)
-    z_sigma = mx.exp(z_log_var / 2.0)
-    return z_mu, z_sigma
 
 
 def vae_resblock_ncdhw(
@@ -300,58 +261,6 @@ def _phase_conv_transpose3d_ncdhw(
     return to_ncdhw(mx.reshape(output, (n, 2 * depth, 2 * height, 2 * width, channels)), mx)
 
 
-def vae_downsample_ncdhw(
-    array: Array,
-    weights: Mapping[str, Array],
-    prefix: str,
-    *,
-    mx: MlxRuntime,
-    num_splits: int,
-    dim_split: int,
-) -> Array:
-    """Downsample with trailing padding inside each aligned convolution chunk."""
-
-    if (
-        num_splits > 1
-        and dim_split in (0, 1, 2)
-        and (int(array.shape[dim_split + 2]) // num_splits) % 2
-    ):
-        raise ValueError("VAE downsampling requires an even input length per split")
-
-    def padded_convolution(
-        chunk: Array,
-        weight: Array,
-        bias: Array | None,
-        *,
-        padding: int,
-        stride: int,
-        mx: MlxRuntime,
-    ) -> Array:
-        """Convolve the padded VAE input before downsampling."""
-        return ops.conv3d_ncdhw(
-            pad_spatial_trailing_ncdhw(chunk, mx),
-            weight,
-            bias,
-            padding=padding,
-            stride=stride,
-            mx=mx,
-        )
-
-    # Split the divisible, unpadded domain. Interior padded ends lie in discarded
-    # overlap; only the final chunk retains the global trailing padding.
-    return split_conv3d_ncdhw(
-        array,
-        _need(weights, f"{prefix}.conv.conv.conv.weight"),
-        _need(weights, f"{prefix}.conv.conv.conv.bias"),
-        padding=0,
-        stride=2,
-        num_splits=num_splits,
-        dim_split=dim_split,
-        mx=mx,
-        convolution=padded_convolution,
-    )
-
-
 def run_vae_decoder_ncdhw(
     array: Array,
     weights: Mapping[str, Array],
@@ -472,90 +381,6 @@ def run_vae_decoder_ncdhw(
         num_splits=splits,
         dim_split=dim_split,
         arithmetic=arithmetic,
-    )
-
-
-def _run_encoder(
-    array: Array,
-    weights: Mapping[str, Array],
-    *,
-    constructor: VaeConstructor,
-    mx: MlxRuntime,
-) -> Array:
-    """Run the VAE encoder on an NCDHW volume and return its final convolution output.
-
-    With `num_splits > 1` convolutions are split along `dim_split`, which needs
-    at least three latent voxels per split. Attention
-    levels are not supported.
-    """
-    channels = int_sequence(constructor["num_channels"], name="num_channels")
-    res_blocks = int_sequence(constructor["num_res_blocks"], name="num_res_blocks")
-    attn = bool_sequence(constructor["attention_levels"], name="attention_levels")
-    groups = int(constructor["norm_num_groups"])
-    eps = float(constructor["norm_eps"])
-    splits = int(constructor["num_splits"])
-    dim_split = int(constructor["dim_split"])
-    if splits > 1 and dim_split in (0, 1, 2):
-        reduction = 1 << (len(channels) - 1)
-        latent_length = int(array.shape[dim_split + 2]) // reduction
-        # The pinned splitter crops a three-voxel halo even on the final encoder grid.
-        if latent_length // splits < 3:
-            raise ValueError("VAE encoder splits require at least three latent voxels of overlap")
-    hidden = _conv(
-        array,
-        weights,
-        "encoder.blocks.0",
-        padding=1,
-        mx=mx,
-        num_splits=splits,
-        dim_split=dim_split,
-        arithmetic=fast_fp32 if is_fast_precision() else ops,
-    )
-    index = 1
-    for level, (_block_out, n_res, has_attn) in enumerate(
-        zip(channels, res_blocks, attn, strict=True)
-    ):
-        if has_attn:
-            raise ValueError("image VAE dest has no attention blocks")
-        for _ in range(n_res):
-            hidden = vae_resblock_ncdhw(
-                hidden,
-                weights,
-                f"encoder.blocks.{index}",
-                num_groups=groups,
-                eps=eps,
-                mx=mx,
-                num_splits=splits,
-                dim_split=dim_split,
-            )
-            index += 1
-        if level != len(channels) - 1:
-            hidden = vae_downsample_ncdhw(
-                hidden,
-                weights,
-                f"encoder.blocks.{index}",
-                mx=mx,
-                num_splits=splits,
-                dim_split=dim_split,
-            )
-            index += 1
-    hidden = group_norm_ncdhw(
-        hidden,
-        _need(weights, f"encoder.blocks.{index}.weight"),
-        _need(weights, f"encoder.blocks.{index}.bias"),
-        num_groups=groups,
-        eps=eps,
-        mx=mx,
-    )
-    index += 1
-    return _conv(
-        hidden,
-        weights,
-        f"encoder.blocks.{index}",
-        padding=1,
-        mx=mx,
-        num_splits=splits,
-        dim_split=dim_split,
     )
 
 

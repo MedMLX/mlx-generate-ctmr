@@ -24,7 +24,7 @@ from mlx_generate_ctmr.ddpm import (
     validate_scaled_linear_arrays,
 )
 from mlx_generate_ctmr.decode import DEFAULT_OVERLAP, DEFAULT_ROI_SIZE
-from mlx_generate_ctmr.mask_decode import decode_mask_latent_to_labels_ncdhw
+from mlx_generate_ctmr.mask_decode import sliding_window_decode_mask_labels_ncdhw
 from mlx_generate_ctmr.mask_unet import (
     PRODUCTION_MASK_UNET_CONSTRUCTOR,
     anatomy_size_context,
@@ -358,7 +358,7 @@ def sample_mask_labels_ncdhw(
         schedule=schedule,
         step_noises=step_noises,
     )
-    logits, labels = decode_mask_latent_to_labels_ncdhw(
+    labels = sliding_window_decode_mask_labels_ncdhw(
         latent,
         vae_weights,
         label_id_map=label_id_map,
@@ -368,7 +368,7 @@ def sample_mask_labels_ncdhw(
         roi=decode_roi,
         overlap=decode_overlap,
     )
-    mx.eval(latent, logits, labels)
+    mx.eval(latent, labels)
     return latent, labels
 
 

@@ -16,11 +16,7 @@ from monai.apps.generation.maisi.networks.diffusion_model_unet_maisi import (
 )
 from monai.networks.schedulers.rectified_flow import RFlowScheduler
 from real_mask import real_liver_mask
-
-from mlx_generate_ctmr._arrays import HostArray, as_numpy
-from mlx_generate_ctmr.condition import binarize_labels_ncdhw
-from mlx_generate_ctmr.from_mask import IDENTITY_AFFINE, FromMaskArrays, sample_ct_from_mask_ncdhw
-from mlx_generate_ctmr.maisi_mlx_from_mask import (
+from tolerances import (
     E2E_DECODE_ATOL,
     E2E_DECODE_RTOL,
     E2E_HU_ATOL,
@@ -28,6 +24,10 @@ from mlx_generate_ctmr.maisi_mlx_from_mask import (
     E2E_LATENT_ATOL,
     E2E_LATENT_RTOL,
 )
+
+from mlx_generate_ctmr._arrays import HostArray, as_numpy
+from mlx_generate_ctmr.condition import binarize_labels_ncdhw
+from mlx_generate_ctmr.from_mask import IDENTITY_AFFINE, FromMaskArrays, sample_ct_from_mask_ncdhw
 from mlx_generate_ctmr.rflow import set_timesteps_rflow
 
 if TYPE_CHECKING:

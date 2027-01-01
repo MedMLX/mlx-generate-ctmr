@@ -27,3 +27,13 @@ UNET_ATOL: Final = 1.0e-5
 # ControlNet uses the UNet path plus 1x1 residual heads.
 CONTROLNET_RTOL: Final = 1.0e-4
 CONTROLNET_ATOL: Final = 1.0e-5
+
+# The two-step golden path runs UNet and ControlNet before VAE decode. Use the
+# same fp32 tolerance budgets as the named component checks.
+E2E_LATENT_RTOL: Final = UNET_RTOL
+E2E_LATENT_ATOL: Final = UNET_ATOL
+E2E_DECODE_RTOL: Final = VAE_RTOL
+E2E_DECODE_ATOL: Final = VAE_ATOL
+# HU = clip(decoded) * 2000 - 1000, so absolute drift scales with the affine.
+E2E_HU_RTOL: Final = VAE_RTOL
+E2E_HU_ATOL: Final = VAE_ATOL * 2000.0

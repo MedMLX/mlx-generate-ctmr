@@ -44,7 +44,7 @@ def run_case(
         output = _arithmetic(arrays, mx)
     elif kind == "from_mask":
         output = _from_mask(inputs, arrays, state, config, mx)
-    elif kind in {"vae", "mask_unet", "unet", "controlnet", "mask_encode", "mask_decode"}:
+    elif kind in {"vae", "mask_unet", "unet", "controlnet", "mask_decode"}:
         output = _networks(kind, inputs, arrays, state, config, mx)
     else:
         raise ValueError(kind)
@@ -71,9 +71,6 @@ def _networks(
     x, t = arrays["x"], arrays["timesteps"]
     output: dict[str, Array] = {}
     if kind == "vae":
-        output["mu"], output["sigma"] = vae.encode_vae_ncdhw(
-            arrays["image"], state, constructor=cast("VaeConstructor", config), mx=mx
-        )
         output["post_quant"], output["decoded"] = vae.decode_vae_ncdhw(
             arrays["z"], state, constructor=cast("VaeConstructor", config), mx=mx
         )
@@ -115,10 +112,6 @@ def _networks(
             conditioning_scale=0.75,
         )
         output.update({f"down_{i}": value for i, value in enumerate(down)})
-    elif kind == "mask_encode":
-        output["mu"], output["sigma"] = mask_vae.encode_mask_vae_ncdhw(
-            arrays["packed"], state, constructor=cast("VaeConstructor", config), mx=mx
-        )
     elif kind == "mask_decode":
         output["post_quant"], output["logits"] = mask_vae.decode_mask_vae_ncdhw(
             arrays["z"], state, constructor=cast("VaeConstructor", config), mx=mx

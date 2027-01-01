@@ -1,4 +1,4 @@
-"""Native MAISI MRI sampling, source controls, and decode."""
+"""Native MAISI MRI sampling and source controls."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
-    from mlx_generate_ctmr._types import Array, RflowConstructor, VaeConstructor
+    from mlx_generate_ctmr._types import Array, RflowConstructor
 
 import math
 from collections.abc import Mapping, Sequence
@@ -17,17 +17,11 @@ from medmlx_core.errors import InvalidInputError
 from medmlx_core.layout import require_ncdhw
 from numpy.typing import NDArray
 
-from mlx_generate_ctmr.decode import sliding_window_decode_ncdhw
+from mlx_generate_ctmr.image import guided_velocity
 from mlx_generate_ctmr.maisi_mlx_from_mask import (
     PRODUCTION_UNET_CONSTRUCTOR,
-    PRODUCTION_VAE_CONSTRUCTOR,
 )
-from mlx_generate_ctmr.precision import vae_arithmetic
-from mlx_generate_ctmr.rflow import set_timesteps_rflow, step_rflow
-from mlx_generate_ctmr.unet import denoise_unet_ncdhw
-
-DECODE_ROI = (80, 80, 80)
-DECODE_OVERLAP = 0.4
+from mlx_generate_ctmr.rflow import sample_rflow, set_timesteps_rflow
 
 
 def mr_timesteps(*, latent_numel: int, num_inference_steps: int = 30) -> NDArray[np.float32]:
@@ -78,7 +72,7 @@ def sample_mr_latent_ncdhw(
     batch, conditioned class (``modality_code``, an index of 8 or more) first and
     unconditional class 0 second, with identical spacing and time, then applies
     ``unconditional + guidance_scale * (conditioned - unconditioned)``. Returns the
-    final latent, not yet divided by the scale factor (``decode_mr_ncdhw`` does that).
+    final latent, not yet divided by the scale factor.
 
     Raises:
         InvalidInputError: If the latent shape, modality code, guidance scale or
@@ -92,66 +86,16 @@ def sample_mr_latent_ncdhw(
     if not math.isfinite(guidance_scale) or guidance_scale <= 0:
         raise InvalidInputError("MRI classifier-free guidance must be finite and positive")
     spacing = mr_spacing_tensor_ncdhw(spacing_mm, mx=mx)
-    # Upstream duplicates spacing and time for both branches, changing only the class.
-    spacing = mx.concatenate([spacing, spacing], axis=0)
-    labels = mx.array([modality_code, 0], dtype=mx.int32)
+    labels = mx.array([modality_code], dtype=mx.int32)
     timesteps = mr_timesteps(
         num_inference_steps=num_inference_steps,
         latent_numel=math.prod(int(size) for size in latent.shape[2:]),
     )
-    next_timesteps = np.concatenate((timesteps[1:], np.zeros(1, dtype=np.float32)))
-    hidden = latent.astype(mx.float32)
-    for timestep, next_timestep in zip(timesteps.tolist(), next_timesteps.tolist(), strict=True):
-        batch = mx.concatenate([hidden, hidden], axis=0)
-        times = mx.full((2,), float(timestep), dtype=mx.float32)
-        _, predictions = denoise_unet_ncdhw(
-            batch,
-            times,
-            labels,
-            spacing,
-            weights,
-            constructor=constructor,
-            mx=mx,
+
+    def velocity(state: Array, timestep: float) -> Array:
+        return guided_velocity(
+            state, timestep, class_labels=labels, spacing=spacing, weights=weights,
+            constructor=constructor, mx=mx, guidance_scale=guidance_scale,
         )
-        conditioned, unconditioned = mx.split(predictions, 2, axis=0)
-        velocity = unconditioned + guidance_scale * (conditioned - unconditioned)
-        hidden, _, _ = step_rflow(hidden, velocity, float(timestep), float(next_timestep))
-        # Materialize each completed step so the lazy graph does not retain the whole trajectory.
-        mx.eval(hidden)
-    return hidden
 
-
-def decode_mr_ncdhw(
-    latent: Array,
-    weights: Mapping[str, Array],
-    *,
-    scale_factor: float,
-    mx: MlxRuntime,
-    constructor: VaeConstructor = PRODUCTION_VAE_CONSTRUCTOR,
-) -> Array:
-    """Decode an MR latent ``(1, 4, D, H, W)`` to ``(1, 1, 4D, 4H, 4W)`` float32.
-
-    The latent is divided by ``scale_factor`` first. Decoding uses 80x80x80
-    latent-voxel Gaussian windows with 0.4 overlap when the latent is larger than
-    one window, as in the source's dynamic inference. Like the other image
-    decoders and ``sample_mr_latent_ncdhw``, it uses the active
-    ``precision``: ``fast_fp32`` by default, or the CUDA-matched
-    ``source_vae`` under ``precision_mode("source-fp32")``.
-
-    Raises:
-        InvalidInputError: If the latent contains non-finite values.
-    """
-    if not bool(mx.all(mx.isfinite(latent)).item()):
-        raise InvalidInputError("MRI sampled latent contains non-finite values")
-    decoded = sliding_window_decode_ncdhw(
-        latent,
-        weights,
-        constructor=constructor,
-        mx=mx,
-        roi=DECODE_ROI,
-        overlap=DECODE_OVERLAP,
-        scale_factor=scale_factor,
-        arithmetic=vae_arithmetic(),
-    )
-    mx.eval(decoded)
-    return decoded
+    return sample_rflow(latent.astype(mx.float32), velocity, timesteps, mx=mx)

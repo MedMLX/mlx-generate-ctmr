@@ -56,8 +56,13 @@ def _geometry(
     Raises InvalidInputError unless the size is three multiples of 32 and the
     spacing is three positive finite values.
     """
-    size = config.output_size if output_size is None else tuple(output_size)
-    spacing = config.spacing_mm if spacing_mm is None else tuple(spacing_mm)
+    if isinstance(output_size, bytes) or isinstance(spacing_mm, bytes):
+        raise InvalidInputError("output_size and spacing_mm must each have three values")
+    try:
+        size = config.output_size if output_size is None else tuple(output_size)
+        spacing = config.spacing_mm if spacing_mm is None else tuple(spacing_mm)
+    except TypeError as exc:
+        raise InvalidInputError("output_size and spacing_mm must each have three values") from exc
     if len(size) != 3 or any(
         isinstance(v, bool) or not isinstance(cast(object, v), int) or v < 32 or v % 32
         for v in size
@@ -68,7 +73,7 @@ def _geometry(
         or not isinstance(cast(object, v), int | float)
         or not np.isfinite(v)
         or v <= 0
-        or v * 100 > np.finfo(np.float16).max
+        or v * 100 > float(np.finfo(np.float16).max)
         for v in spacing
     ):
         raise InvalidInputError("spacing_mm must be three positive finite FP16-scalable values")
@@ -138,7 +143,7 @@ def _sample_owned_image_latent(
 
 @dataclass(frozen=True, slots=True)
 class ImageRequest:
-    """A validated image-only MR request: grid, conditioning, decoder plan and destination."""
+    """A validated image-only MR request: grid, conditioning and decoder plan."""
 
     config: ModelConfiguration
     size: tuple[int, ...]
@@ -151,12 +156,15 @@ class ImageRequest:
     roi: tuple[int, ...]
     overlap: float
     constructor: VaeConstructor
-    destination: Path
+
+
+def image_destination(output: Path, configuration: str) -> Path:
+    """Return the NIfTI path an MR run writes inside ``output``."""
+    return output / f"synthetic_{configuration.replace('-', '_')}.nii.gz"
 
 
 def check_image_request(
     *,
-    output_dir: PathArg,
     configuration: str,
     modality: str | int | None,
     output_size: Sequence[int] | None,
@@ -168,18 +176,17 @@ def check_image_request(
     sliding_window_size: Sequence[int] | None,
     sliding_window_overlap: float | None,
     autoencoder_tp_num_splits: int | None,
-    overwrite: bool,
 ) -> ImageRequest:
-    """Validate an image-only MR request without reading weights or loading MLX.
+    """Validate an image-only MR request without touching files or loading MLX.
 
-    ``None`` selects configuration defaults for geometry, guidance and step count,
-    and the image path's defaults for the sliding-window arguments.
+    The argument preflight and the run both use this check. ``None`` selects
+    configuration defaults for geometry, guidance and step count, and the image
+    path's defaults for the sliding-window arguments.
 
     Raises:
-        InvalidInputError: If an argument is invalid, ``output_dir`` is a file, or
-            the output already exists and ``overwrite`` is false.
+        InvalidInputError: If an argument is invalid.
     """
-    from mlx_generate_ctmr.medmlx import parse_options, refuse_existing
+    from mlx_generate_ctmr.medmlx import parse_options
 
     config = get_configuration(configuration)
     size, spacing = _geometry(config, output_size, spacing_mm)
@@ -201,8 +208,6 @@ def check_image_request(
         sliding_window_overlap=sliding_window_overlap,
         autoencoder_tp_num_splits=autoencoder_tp_num_splits,
     )
-    if not isinstance(cast(object, overwrite), bool):
-        raise InvalidInputError("overwrite must be a boolean")
     roi = options.sliding_window_size or IMAGE_ROI
     overlap = (
         IMAGE_OVERLAP if options.sliding_window_overlap is None else options.sliding_window_overlap
@@ -227,11 +232,6 @@ def check_image_request(
                 "choose autoencoder_tp_num_splits=1 or a compatible window"
             )
         constructor["num_splits"] = 1
-    output = Path(output_dir).expanduser().resolve()
-    if output.exists() and not output.is_dir():
-        raise InvalidInputError(f"output_dir is not a directory: {output}")
-    destination = output / f"synthetic_{configuration.replace('-', '_')}.nii.gz"
-    refuse_existing(output, {"image": destination}, overwrite=overwrite)
     return ImageRequest(
         config=config,
         size=size,
@@ -244,15 +244,14 @@ def check_image_request(
         roi=tuple(roi),
         overlap=overlap,
         constructor=constructor,
-        destination=destination,
     )
 
 
-def run_image(request: ImageRequest, *, weights_path: PathArg) -> RunResult[str]:
+def run_image(request: ImageRequest, *, output: Path, weights_path: PathArg) -> RunResult[str]:
     """Generate one validated image-only MR volume and write it as an int16 NIfTI.
 
     Checks the converted weights in ``weights_path`` and writes
-    ``synthetic_mr.nii.gz`` or ``synthetic_mr_brain.nii.gz`` (``request.destination``).
+    ``synthetic_mr.nii.gz`` or ``synthetic_mr_brain.nii.gz`` in ``output``.
     The saved affine is diagonal with the requested millimeter spacing and zero
     origin; no reference-image geometry is copied. The NIfTI header's spatial
     unit is millimeters. Returns
@@ -261,7 +260,7 @@ def run_image(request: ImageRequest, *, weights_path: PathArg) -> RunResult[str]
     generated grid (no input grid, no units: MR intensities are arbitrary).
 
     Raises:
-        InvalidInputError: If ``output_dir`` is the weights folder.
+        InvalidInputError: If ``output`` is the weights folder.
         AssetNotReadyError: If the converted weights are missing or do not match
             the pinned catalog.
         ModelExecutionError: If sampling, decoding or writing fails.
@@ -276,10 +275,10 @@ def run_image(request: ImageRequest, *, weights_path: PathArg) -> RunResult[str]
         label=f"NV-Generate-{configuration} weights",
         hint="Download the matching safetensors weights from MedMLX/mlx-generate-ctmr.",
     )
-    if request.destination.parent == directory:
+    if output == directory:
         raise InvalidInputError("output_dir must differ from weights_path")
     return _execute_image(
-        request.destination,
+        image_destination(output, configuration),
         directory,
         request.config,
         size=request.size,
@@ -323,7 +322,9 @@ def _execute_image(
     mx = import_mlx()
     vae: dict[str, Array] = {}
     with bounded_cache_limit(mx):
-        mx.reset_peak_memory()
+        from mlx_generate_ctmr.medmlx import reset_peak_memory
+
+        reset_peak_memory(mx)
         try:
             sampled, diffusion_load_s = _sample_owned_image_latent(
                 directory, config, mx, size=size, spacing=spacing, modality=modality,

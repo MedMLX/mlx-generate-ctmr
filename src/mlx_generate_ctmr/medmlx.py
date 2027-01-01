@@ -15,15 +15,16 @@ research data, not for clinical use.
 from __future__ import annotations
 
 import hashlib
-import math
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from os import PathLike
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 from mlx_generate_ctmr._arrays import Float64Array, HostArray, NumericArray
@@ -42,7 +43,7 @@ from medmlx_core.errors import (
     MissingDependencyError,
     ModelExecutionError,
 )
-from medmlx_core.files import publish
+from medmlx_core.files import output_targets, publish
 from medmlx_core.geometry import same_grid
 from medmlx_core.maisi import (
     MAISI_LABELS,
@@ -72,7 +73,7 @@ from mlx_generate_ctmr._records import (
     RunResult,
 )
 from mlx_generate_ctmr.attention_budget import attention_memory_budget
-from mlx_generate_ctmr.configurations import Configuration, get_configuration
+from mlx_generate_ctmr.configurations import get_configuration
 from mlx_generate_ctmr.decode import DEFAULT_OVERLAP, DEFAULT_ROI_SIZE
 from mlx_generate_ctmr.from_mask import (
     FromMaskLatent,
@@ -110,7 +111,7 @@ from mlx_generate_ctmr.mask_decode import (
     sliding_window_decode_mask_labels_ncdhw,
 )
 from mlx_generate_ctmr.mask_postprocess import postprocess_mask
-from mlx_generate_ctmr.mask_qc import validate_write_and_require_maisi_mask
+from mlx_generate_ctmr.mask_qc import MaisiMaskQcReceipt, validate_maisi_mask
 from mlx_generate_ctmr.mask_unet import PRODUCTION_MASK_UNET_CONSTRUCTOR
 from mlx_generate_ctmr.mask_vae import PRODUCTION_MASK_VAE_CONSTRUCTOR
 from mlx_generate_ctmr.precision import (
@@ -213,6 +214,7 @@ MR_BRAIN_MODEL: Final[ModelDeclaration] = {
 }
 
 type _PathArg = str | PathLike[str]
+type _Writes = Mapping[Path, Callable[[Path], object]]
 type ConfigurationName = Literal["ct", "mr", "mr-brain"]
 type ModelId = Literal["mlx-generate-ctmr-ct", "mlx-generate-ctmr-mr", "mlx-generate-ctmr-mr-brain"]
 
@@ -262,9 +264,30 @@ class SeedLineage:
         return {"root": self.root, "mask": self.mask, "ct": self.ct, "pet": self.pet}
 
 
+_before_reset = ContextVar[Callable[[], object] | None]("before_peak_reset", default=None)
+
+
+@contextmanager
+def observe_memory_resets(observe: Callable[[], object]) -> Generator[None]:
+    """Let a supervising worker capture each stage's MLX peak before reset."""
+    token = _before_reset.set(observe)
+    try:
+        yield
+    finally:
+        _before_reset.reset(token)
+
+
+def reset_peak_memory(mx: MlxRuntime) -> None:
+    observe = _before_reset.get()
+    if observe is not None:
+        observe()
+    mx.reset_peak_memory()
+
+
 def validate_arguments(
     *,
     model: str,
+    weights_path: _PathArg | None = None,
     modality: str | int | None = None,
     output_size: Sequence[int] | None = None,
     spacing_mm: Sequence[float] | None = None,
@@ -307,6 +330,12 @@ def validate_arguments(
     )
     if configuration == "ct":
         _validate_ct_options(
+            weights_path=weights_path,
+            mask_weights_path=mask_weights_path,
+            mask_label_dict_path=mask_label_dict_path,
+            anatomy_size_conditions_path=anatomy_size_conditions_path,
+            mask_database_path=mask_database_path,
+            mask_directory=mask_directory,
             guidance_scale=guidance_scale,
             guidance_execution=guidance_execution,
             label_map_path=label_map_path,
@@ -324,7 +353,9 @@ def validate_arguments(
             autoencoder_tp_num_splits=autoencoder_tp_num_splits,
         )
         return
-    _validate_mr_options(
+    _check_mr_request(
+        configuration=configuration,
+        modality=modality,
         guidance_scale=guidance_scale,
         guidance_execution=guidance_execution,
         label_map_path=label_map_path,
@@ -387,43 +418,10 @@ def _validate_common_options(
     return configuration, qc_enabled
 
 
-def _check_mr_mode_controls(
+def _check_mr_request(
     *,
-    label_map_path: _PathArg | None,
-    anatomy: Sequence[str] | None,
-    anatomy_size: Mapping[str, float] | None,
-    mask_weights_path: _PathArg | None,
-    mask_label_dict_path: _PathArg | None,
-    anatomy_size_conditions_path: _PathArg | None,
-    generation_mode: str | None,
-    body_regions: Sequence[str],
-    mask_database_path: _PathArg | None,
-    mask_directory: _PathArg | None,
-    mask_generation_num_inference_steps: int | None,
-) -> None:
-    """Reject CT-only controls and non-image generation modes on MR configurations."""
-    if any(
-        value is not None
-        for value in (
-            label_map_path,
-            anatomy,
-            anatomy_size,
-            mask_weights_path,
-            mask_label_dict_path,
-            anatomy_size_conditions_path,
-            mask_generation_num_inference_steps,
-            mask_database_path,
-            mask_directory,
-            body_regions or None,
-        )
-    ):
-        raise InvalidInputError("MR image generation does not accept mask or anatomy controls")
-    if generation_mode not in {None, "image"}:
-        raise InvalidInputError("MR configurations require generation_mode='image'")
-
-
-def _validate_mr_options(
-    *,
+    configuration: ConfigurationName,
+    modality: str | int | None,
     guidance_scale: float | None,
     guidance_execution: str,
     label_map_path: _PathArg | None,
@@ -444,86 +442,41 @@ def _validate_mr_options(
     sliding_window_size: Sequence[int] | None,
     sliding_window_overlap: float | None,
     autoencoder_tp_num_splits: int | None,
-) -> None:
-    """Validate pure MR and MR-Brain options without touching files or MLX."""
-    _check_mr_mode_controls(
-        label_map_path=label_map_path,
-        anatomy=anatomy,
-        anatomy_size=anatomy_size,
-        mask_weights_path=mask_weights_path,
-        mask_label_dict_path=mask_label_dict_path,
-        anatomy_size_conditions_path=anatomy_size_conditions_path,
-        generation_mode=generation_mode,
-        body_regions=body_regions,
-        mask_database_path=mask_database_path,
-        mask_directory=mask_directory,
-        mask_generation_num_inference_steps=mask_generation_num_inference_steps,
+) -> ImageRequest:
+    """Validate MR and MR-Brain options without touching files or MLX."""
+    from mlx_generate_ctmr.image_runner import check_image_request
+
+    if any(
+        value is not None
+        for value in (
+            label_map_path,
+            anatomy,
+            anatomy_size,
+            mask_weights_path,
+            mask_label_dict_path,
+            anatomy_size_conditions_path,
+            mask_generation_num_inference_steps,
+            mask_database_path,
+            mask_directory,
+            body_regions or None,
+        )
+    ):
+        raise InvalidInputError("MR image generation does not accept mask or anatomy controls")
+    if generation_mode not in {None, "image"}:
+        raise InvalidInputError("MR configurations require generation_mode='image'")
+    return check_image_request(
+        configuration=configuration,
+        modality=modality,
+        output_size=output_size,
+        spacing_mm=spacing_mm,
+        guidance_scale=guidance_scale,
+        guidance_execution=guidance_execution,
+        seed=seed,
+        num_inference_steps=num_inference_steps,
+        sliding_window_size=sliding_window_size,
+        sliding_window_overlap=sliding_window_overlap,
+        autoencoder_tp_num_splits=autoencoder_tp_num_splits,
     )
-    if guidance_execution not in {"batched", "sequential"}:
-        raise InvalidInputError("guidance_execution must be 'batched' or 'sequential'")
-    if guidance_scale is not None:
-        if isinstance(cast(object, guidance_scale), bool) or not isinstance(
-            cast(object, guidance_scale), int | float
-        ):
-            raise InvalidInputError("guidance_scale must be a number")
-        scale = float(guidance_scale)
-        if not math.isfinite(scale) or scale < 0.0:
-            raise InvalidInputError("guidance_scale must be a non-negative finite number")
-    if type(seed) is not int or seed < 0:
-        raise InvalidInputError("NV-Generate seed must be a non-negative integer")
-    if num_inference_steps is not None and (
-        type(num_inference_steps) is not int or not 1 <= num_inference_steps <= 1000
-    ):
-        raise InvalidInputError("NV-Generate num_inference_steps must be in 1..1000")
-    if autoencoder_tp_num_splits is not None and (
-        type(autoencoder_tp_num_splits) is not int
-        or autoencoder_tp_num_splits not in {1, 2, 4, 8, 16}
-    ):
-        raise InvalidInputError("NV-Generate autoencoder_tp_num_splits must be 1, 2, 4, 8, or 16")
-    if sliding_window_size is not None:
-        if isinstance(cast(object, sliding_window_size), str | bytes) or not isinstance(
-            cast(object, sliding_window_size), Sequence
-        ):
-            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
-        values = tuple(sliding_window_size)
-        if len(values) != 3 or any(type(value) is not int for value in values):
-            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
-        if any(value <= 0 or value % 16 != 0 for value in values):
-            raise InvalidInputError(
-                "NV-Generate sliding-window dimensions must be positive multiples of 16"
-            )
-    if sliding_window_overlap is not None:
-        if isinstance(cast(object, sliding_window_overlap), bool) or not isinstance(
-            cast(object, sliding_window_overlap), int | float
-        ):
-            raise InvalidInputError("NV-Generate sliding_window_overlap must be a number")
-        overlap = float(sliding_window_overlap)
-        if not 0.0 <= overlap < 1.0:
-            raise InvalidInputError(
-                "NV-Generate sliding_window_overlap must be at least 0 and less than 1"
-            )
-    if output_size is not None:
-        if isinstance(cast(object, output_size), str | bytes) or not isinstance(
-            cast(object, output_size), Sequence
-        ):
-            raise InvalidInputError("output_size must be three positive integers")
-        shape = tuple(output_size)
-        if len(shape) != 3 or any(type(value) is not int or value <= 0 for value in shape):
-            raise InvalidInputError("output_size must be three positive integers")
-    if spacing_mm is not None:
-        if isinstance(cast(object, spacing_mm), str | bytes) or not isinstance(
-            cast(object, spacing_mm), Sequence
-        ):
-            raise InvalidInputError("spacing_mm must be three positive finite numbers")
-        spacing = tuple(spacing_mm)
-        if len(spacing) != 3 or any(
-            isinstance(cast(object, value), bool)
-            or not isinstance(cast(object, value), int | float)
-            or not math.isfinite(float(value))
-            or float(value) <= 0.0
-            for value in spacing
-        ):
-            raise InvalidInputError("spacing_mm must be three positive finite numbers")
 
 
 def run(
@@ -637,10 +590,9 @@ def run(
             combined with anatomy-size controls.
         mask_database_path: Candidate-mask database for archive-based paired CT.
         mask_directory: Directory containing the candidate masks for archive-based paired CT.
-        seed: Nonnegative root seed; paired CT derives separate mask and CT seeds.
+        seed: Nonnegative root seed below 2**64; paired CT derives separate mask and CT seeds.
         num_inference_steps: Image-generation steps, 1..1000; None uses the default.
-        mask_generation_num_inference_steps: Mask-generation steps, 1..1000; not
-            accepted for CT from-mask or MR.
+        mask_generation_num_inference_steps: Learned paired CT mask steps, 1..1000.
         sliding_window_size: Three positive multiples of 16 for latent decoding,
             or None for the configuration default.
         sliding_window_overlap: Decoder window overlap in [0, 1), or None for the default.
@@ -664,8 +616,10 @@ def run(
     has no units). The CT label maps (``target_mask``, ``prepared_mask``,
     ``conditioning_mask``, ``generated_mask``) are ``label_map`` artifacts whose
     labels are the nonzero MAISI values that file contains, named from the MAISI
-    label table. ``mask_qc``, ``conditioning_mask_qc``, ``stage_mask_qc`` and
-    ``ct_intensity_qc`` are ``report`` JSON receipts.
+    label table. CT returns a ``mask_qc`` JSON report. Both paired modes also
+    return ``conditioning_mask`` and ``conditioning_mask_qc``. Only learned mode
+    returns ``generated_mask``. With intensity checks enabled, ``ct_intensity_qc``
+    points to the accepted attempt's JSON report.
 
     Raises:
         InvalidInputError: If an argument is invalid or an output exists and
@@ -687,8 +641,6 @@ def run(
         precision=precision,
     )
     output = Path(output_dir).expanduser().resolve()
-    if output.exists() and not output.is_dir():
-        raise InvalidInputError(f"output_dir is not a directory: {output}")
     statistics = None
     planned_outputs = [output]
     if qc_enabled:
@@ -702,11 +654,16 @@ def run(
             raise InvalidInputError(f"Invalid CT QC statistics: {error}") from error
         # Each QC attempt writes its own outputs; refuse any conflict before the first.
         planned_outputs = [attempt_directory(output, index) for index in range(ct_qc_max_attempts)]
-    image_request: ImageRequest | None = None
-    prevalidated_ct: tuple[_Options, Path | None] | None = None
+    request: ImageRequest | tuple[_Options, Path | None]
     # Check every argument before downloading weights, so a typo fails at once.
     if configuration == "ct":
-        options, resolved_mask = _check_ct_request(
+        options = _validate_ct_options(
+            weights_path=weights_path,
+            mask_weights_path=mask_weights_path,
+            mask_label_dict_path=mask_label_dict_path,
+            anatomy_size_conditions_path=anatomy_size_conditions_path,
+            mask_database_path=mask_database_path,
+            mask_directory=mask_directory,
             guidance_scale=guidance_scale,
             guidance_execution=guidance_execution,
             label_map_path=label_map_path,
@@ -723,8 +680,15 @@ def run(
             sliding_window_overlap=sliding_window_overlap,
             autoencoder_tp_num_splits=autoencoder_tp_num_splits,
         )
+        resolved_mask = _resolve_mask(label_map_path)
+        outputs = _ct_outputs(options)
+        if qc_enabled:
+            outputs["ct_intensity_qc"] = "ct_intensity_qc.json"
         for directory in planned_outputs:
-            _refuse_ct_outputs(directory, resolved_mask, overwrite=overwrite)
+            output_targets(
+                directory, outputs, overwrite=overwrite,
+                inputs=() if resolved_mask is None else (resolved_mask,),
+            )
         _check_supplied_ct_assets(
             options,
             mask_weights_path=mask_weights_path,
@@ -733,11 +697,15 @@ def run(
             mask_database_path=mask_database_path,
             mask_directory=mask_directory,
         )
-        prevalidated_ct = (options, resolved_mask)
+        request = (options, resolved_mask)
     else:
-        from mlx_generate_ctmr.image_runner import check_image_request
+        from mlx_generate_ctmr.image_runner import image_destination
 
-        _check_mr_mode_controls(
+        request = _check_mr_request(
+            configuration=configuration,
+            modality=modality,
+            guidance_scale=guidance_scale,
+            guidance_execution=guidance_execution,
             label_map_path=label_map_path,
             anatomy=anatomy,
             anatomy_size=anatomy_size,
@@ -748,29 +716,23 @@ def run(
             body_regions=body_regions,
             mask_database_path=mask_database_path,
             mask_directory=mask_directory,
-            mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-        )
-        image_request = check_image_request(
-            output_dir=output,
-            configuration=configuration,
-            modality=modality,
             output_size=output_size,
             spacing_mm=spacing_mm,
-            guidance_scale=guidance_scale,
-            guidance_execution=guidance_execution,
             seed=seed,
             num_inference_steps=num_inference_steps,
+            mask_generation_num_inference_steps=mask_generation_num_inference_steps,
             sliding_window_size=sliding_window_size,
             sliding_window_overlap=sliding_window_overlap,
             autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-            overwrite=overwrite,
+        )
+        output_targets(
+            output, {"image": image_destination(output, configuration).name}, overwrite=overwrite
         )
 
     from medmlx_core.weights import model_folder, weights_revision
 
     folder = model_folder(model, weights_path)
     managed_root = folder.parent if weights_path is None else None
-    weights_path = folder
     if configuration == "ct":
         # Managed downloads keep mask/ beside the selected ct/ folder; explicit
         # local model folders can instead contain mask/ themselves.
@@ -823,31 +785,13 @@ def run(
                 result = _run_once(
                     output_dir=attempt_output,
                     seed=attempt_seed,
-                    weights_path=weights_path,
-                    configuration=configuration,
-                    modality=modality,
-                    output_size=output_size,
-                    spacing_mm=spacing_mm,
-                    guidance_scale=guidance_scale,
-                    guidance_execution=guidance_execution,
-                    label_map_path=label_map_path,
-                    anatomy=anatomy,
-                    anatomy_size=anatomy_size,
+                    weights_path=folder,
+                    request=request,
                     mask_weights_path=mask_weights_path,
                     mask_label_dict_path=mask_label_dict_path,
                     anatomy_size_conditions_path=anatomy_size_conditions_path,
-                    generation_mode=generation_mode,
-                    body_regions=body_regions,
                     mask_database_path=mask_database_path,
                     mask_directory=mask_directory,
-                    num_inference_steps=num_inference_steps,
-                    mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-                    sliding_window_size=sliding_window_size,
-                    sliding_window_overlap=sliding_window_overlap,
-                    autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-                    overwrite=overwrite,
-                    _prevalidated_ct=prevalidated_ct,
-                    _prevalidated_image=image_request,
                 )
         finally:
             _release_mlx_cache()
@@ -889,121 +833,30 @@ def _release_mlx_cache() -> None:
 
 def _run_once(
     *,
-    output_dir: _PathArg,
-    weights_path: _PathArg,
-    configuration: ConfigurationName = "ct",
-    modality: str | int | None = None,
-    output_size: Sequence[int] | None = None,
-    spacing_mm: Sequence[float] | None = None,
-    guidance_scale: float | None = None,
-    guidance_execution: GuidanceExecution = "batched",
-    label_map_path: _PathArg | None = None,
-    anatomy: Sequence[str] | None = None,
-    anatomy_size: Mapping[str, float] | None = None,
-    mask_weights_path: _PathArg | None = None,
-    mask_label_dict_path: _PathArg | None = None,
-    anatomy_size_conditions_path: _PathArg | None = None,
-    generation_mode: GenerationMode | None = None,
-    body_regions: Sequence[str] = (),
-    mask_database_path: _PathArg | None = None,
-    mask_directory: _PathArg | None = None,
-    seed: int = 0,
-    num_inference_steps: int | None = None,
-    mask_generation_num_inference_steps: int | None = None,
-    sliding_window_size: Sequence[int] | None = None,
-    sliding_window_overlap: float | None = None,
-    autoencoder_tp_num_splits: int | None = None,
-    overwrite: bool = False,
-    _prevalidated_ct: tuple[_Options, Path | None] | None = None,
-    _prevalidated_image: ImageRequest | None = None,
+    output_dir: Path,
+    seed: int,
+    weights_path: Path,
+    request: ImageRequest | tuple[_Options, Path | None],
+    mask_weights_path: _PathArg | None,
+    mask_label_dict_path: _PathArg | None,
+    anatomy_size_conditions_path: _PathArg | None,
+    mask_database_path: _PathArg | None,
+    mask_directory: _PathArg | None,
 ) -> RunResult[str]:
-    """Generate a synthetic CT and its MAISI label map on the MLX Metal GPU.
+    """Generate once from a request that :func:`run` already validated.
 
-    ``configuration='mr'`` or ``'mr-brain'`` instead generates one image without
-    labels (``generation_mode='image'``). ``modality`` is an upstream name or index;
-    omitted, it defaults to T1 (9). ``output_size``, ``spacing_mm`` and
-    ``guidance_scale`` default to the pinned variant JSON. MR weights contain VAE
-    and UNet tensors in ``model.safetensors``. The output is
-    int16 MR intensity on a diagonal RAS affine, without an upper intensity clip.
-
-    ``from_mask`` (the default when ``label_map_path`` is given) renders a CT from a 3D
-    MAISI label NIfTI with labels 0..132 plus body label 200, at 256x256x128 or
-    256x256x256. The mask is reoriented to its closest canonical RAS grid
-    (``input_mask_ras.nii.gz``), and the CT and label map are written on that grid:
-    the input's voxels with permuted or flipped axes and the matching affine.
-    Background enclosed by the body in an axial slice is filled with label 200
-    before conditioning.
-
-    ``paired`` (the default otherwise) generates a learned mask when size controls
-    are supplied, or selects and augments a mask from ``mask_database_path`` and
-    ``mask_directory`` otherwise. Anatomy selections use canonical MAISI names;
-    size scales are 0..1 or -1, with at most one controlled tumor. Archive selection
-    accepts ``body_regions``. Requested output geometry defaults to 256x256x256 at
-    1.5 mm and is resampled with nearest-neighbor spacing and centered crop/pad.
-    Delivered labels keep requested anatomy and fold other anatomy into body 200.
-
-    For CT, ``weights_path`` contains VAE, UNet and ControlNet tensors in
-    ``model.safetensors``. Learned paired runs also need ``mask_weights_path``
-    with mask-generation ``model.safetensors``, the source
-    ``configs/label_dict_124_to_132.json`` as ``mask_label_dict_path``, and
-    ``datasets/all_anatomy_size_conditions.json`` as ``anatomy_size_conditions_path``.
-    Archive-based paired runs instead require the mask database and directory.
-
-    ``seed`` seeds the from-mask latent; a paired run derives distinct mask and CT
-    seeds from it. Inference steps are 1..1000; defaults are 30 rflow steps and
-    1000 mask DDPM steps. Every output requires human review and is not ground truth.
+    ``request`` is an MR image request, or the CT options with the resolved from-mask
+    input (``None`` for paired generation). For CT, ``seed`` replaces the options' root
+    seed, because each QC retry supplies a new one for direct CT sampling and for the
+    paired mask/CT lineage.
     """
-
-    if _prevalidated_image is not None:
+    if not isinstance(request, tuple):
         from mlx_generate_ctmr.image_runner import run_image
 
-        return run_image(_prevalidated_image, weights_path=weights_path)
-    config = get_configuration(configuration)
-    config.modality_index(modality)
-    if config.name is not Configuration.CT:
-        from mlx_generate_ctmr.image_runner import check_image_request, run_image
-
-        request = check_image_request(
-            output_dir=output_dir,
-            configuration=configuration,
-            modality=modality,
-            output_size=output_size,
-            spacing_mm=spacing_mm,
-            guidance_scale=guidance_scale,
-            guidance_execution=guidance_execution,
-            seed=seed,
-            num_inference_steps=num_inference_steps,
-            sliding_window_size=sliding_window_size,
-            sliding_window_overlap=sliding_window_overlap,
-            autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-            overwrite=overwrite,
-        )
-        return run_image(request, weights_path=weights_path)
-    output = Path(output_dir).expanduser().resolve()
-    if _prevalidated_ct is None:
-        options, resolved_mask = _check_ct_request(
-            guidance_scale=guidance_scale,
-            guidance_execution=guidance_execution,
-            label_map_path=label_map_path,
-            anatomy=anatomy,
-            anatomy_size=anatomy_size,
-            generation_mode=generation_mode,
-            body_regions=body_regions,
-            output_size=output_size,
-            spacing_mm=spacing_mm,
-            seed=seed,
-            num_inference_steps=num_inference_steps,
-            mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-            sliding_window_size=sliding_window_size,
-            sliding_window_overlap=sliding_window_overlap,
-            autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-        )
-        _refuse_ct_outputs(output, resolved_mask, overwrite=overwrite)
-    else:
-        validated, resolved_mask = _prevalidated_ct
-        # The validated request holds the root seed. QC retries supply a new
-        # one for both direct CT sampling and the paired mask/CT lineage.
-        options = replace(validated, seed=seed)
+        return run_image(request, output=output_dir, weights_path=weights_path)
+    output = output_dir.resolve()
+    validated, resolved_mask = request
+    options = replace(validated, seed=seed)
     weights_dir = require_weights_dir(
         weights_path,
         networks=_CT_NETWORKS,
@@ -1074,6 +927,12 @@ def _run_once(
 
 def _validate_ct_options(
     *,
+    weights_path: _PathArg | None,
+    mask_weights_path: _PathArg | None,
+    mask_label_dict_path: _PathArg | None,
+    anatomy_size_conditions_path: _PathArg | None,
+    mask_database_path: _PathArg | None,
+    mask_directory: _PathArg | None,
     guidance_scale: float | None,
     guidance_execution: str,
     label_map_path: _PathArg | None,
@@ -1108,6 +967,23 @@ def _validate_ct_options(
         autoencoder_tp_num_splits=autoencoder_tp_num_splits,
     )
     options = _with_mask_geometry(options, body_regions, output_size, spacing_mm)
+    archive = options.generation_mode == "paired" and not options.anatomy_size
+    if not options.anatomy_size:
+        for name, path in (
+            ("mask_weights_path", mask_weights_path),
+            ("mask_label_dict_path", mask_label_dict_path),
+            ("anatomy_size_conditions_path", anatomy_size_conditions_path),
+        ):
+            if path is not None:
+                raise InvalidInputError(f"{name} requires learned paired CT with anatomy_size")
+    archive_inputs = (
+        ("mask_database_path", mask_database_path), ("mask_directory", mask_directory)
+    )
+    for name, path in archive_inputs:
+        if path is not None and not archive:
+            raise InvalidInputError(f"{name} requires archive paired CT")
+        if archive and path is None and weights_path is None:
+            raise InvalidInputError(f"archive paired generation requires {name}")
     if options.generation_mode == "paired":
         if label_map_path is not None:
             raise InvalidInputError("paired generation does not accept label_map_path")
@@ -1117,70 +993,15 @@ def _validate_ct_options(
     return options
 
 
-def _check_ct_request(
-    *,
-    guidance_scale: float | None,
-    guidance_execution: str,
-    label_map_path: _PathArg | None,
-    anatomy: Sequence[str] | None,
-    anatomy_size: Mapping[str, float] | None,
-    generation_mode: str | None,
-    body_regions: Sequence[str],
-    output_size: Sequence[int] | None,
-    spacing_mm: Sequence[float] | None,
-    seed: int,
-    num_inference_steps: int | None,
-    mask_generation_num_inference_steps: int | None,
-    sliding_window_size: Sequence[int] | None,
-    sliding_window_overlap: float | None,
-    autoencoder_tp_num_splits: int | None,
-) -> tuple[_Options, Path | None]:
-    """Validate the CT options and return them with the resolved from-mask input.
-
-    The mask is ``None`` for paired generation. Reads no weights and writes nothing.
-
-    Raises:
-        InvalidInputError: If an option is invalid or conflicts with the mode, or the
-            from-mask input is missing or not a NIfTI file.
-    """
-    options = _validate_ct_options(
-        guidance_scale=guidance_scale,
-        guidance_execution=guidance_execution,
-        label_map_path=label_map_path,
-        anatomy=anatomy,
-        anatomy_size=anatomy_size,
-        generation_mode=generation_mode,
-        body_regions=body_regions,
-        output_size=output_size,
-        spacing_mm=spacing_mm,
-        seed=seed,
-        num_inference_steps=num_inference_steps,
-        mask_generation_num_inference_steps=mask_generation_num_inference_steps,
-        sliding_window_size=sliding_window_size,
-        sliding_window_overlap=sliding_window_overlap,
-        autoencoder_tp_num_splits=autoencoder_tp_num_splits,
-    )
+def _resolve_mask(label_map_path: _PathArg | None) -> Path | None:
     if label_map_path is None:
-        return options, None
+        return None
     resolved_mask = Path(label_map_path).expanduser().resolve()
     if not resolved_mask.is_file():
         raise InvalidInputError(f"Missing MAISI mask: {resolved_mask}")
     if not resolved_mask.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError("MAISI label_map_path must be a .nii or .nii.gz NIfTI file")
-    return options, resolved_mask
-
-
-def _refuse_ct_outputs(output: Path, mask: Path | None, *, overwrite: bool) -> None:
-    """Refuse a file ``output``, an output that would replace ``mask``, and existing outputs.
-
-    ``mask`` is the from-mask input, or ``None`` for paired generation.
-    """
-    if output.exists() and not output.is_dir():
-        raise InvalidInputError(f"output_dir is not a directory: {output}")
-    outputs = _paired_outputs(output) if mask is None else _from_mask_outputs(output)
-    if mask in outputs.values():
-        raise InvalidInputError("NV-Generate-CT outputs must not overwrite the input mask")
-    refuse_existing(output, outputs, overwrite=overwrite)
+    return resolved_mask
 
 
 def _check_supplied_ct_assets(
@@ -1229,13 +1050,16 @@ def _run_from_mask(
     seed: int,
     output_anatomy: Sequence[str] = (),
     mask_from_model: bool = False,
+    conditioning_qc: MaisiMaskQcReceipt | None = None,
+    stage_writes: _Writes | None = None,
 ) -> RunResult[Path]:
     """Run one explicit-MLX from-mask job and write the canonical CT/label pair.
 
     Supplied masks get an axial body-envelope hole fill before conditioning. A
     mask from the learned model (``mask_from_model``) is used unchanged, as the
     pinned source does: on the seed-0 capture the fill accounted for nearly all
-    mask disagreement with upstream.
+    mask disagreement with upstream. ``stage_writes`` holds a paired run's mask files,
+    published with this stage's outputs once the CT succeeds.
     """
 
     vae_ctor = cast("VaeConstructor", dict(PRODUCTION_VAE_CONSTRUCTOR))
@@ -1258,25 +1082,16 @@ def _run_from_mask(
         if mask_from_model:
             raise ModelExecutionError(f"NV-Generate-CT MLX failed: {exc}") from exc
         raise
-    # Write only an accepted mask: a rejected one must leave no output that
-    # blocks a corrected rerun into the same directory.
     label = np.asarray(mask_data, dtype=np.int16)[None, None, ...]
     raw_spacing = mask_facts["spacing"]
     spacing_mm = (float(raw_spacing[0]), float(raw_spacing[1]), float(raw_spacing[2]))
     affine = mask_affine
-    publish({
-        prepared: lambda staged: write_volume(
-            staged, mask_data, mask_affine, dtype=mask_data.dtype.type
-        )
-    })
     started = time.perf_counter()
     try:
-        validate_write_and_require_maisi_mask(
-            output / _MASK_QC,
-            label[0, 0],
-            spacing=spacing_mm,
-            orientation=("R", "A", "S"),
+        receipt = conditioning_qc or validate_maisi_mask(
+            label[0, 0], spacing=spacing_mm, orientation=MASK_ORIENTATION,
         )
+        receipt.require_valid()
         if mask_from_model:
             mask_preprocessing: JsonObject = {"recipe": "none", "filled_voxels": 0}
         else:
@@ -1293,7 +1108,7 @@ def _run_from_mask(
 
         vae_weights: dict[str, Array] = {}
         with bounded_cache_limit(mx):
-            mx.reset_peak_memory()
+            reset_peak_memory(mx)
             try:
                 sampled, diffusion_load_s = _sample_owned_ct_latent(
                     weights_dir, mx, label, spacing_mm, affine=affine, seed=seed, options=options,
@@ -1331,7 +1146,14 @@ def _run_from_mask(
         )
         ct_target = output / _SYNTHETIC_CT
         label_target = output / _SYNTHETIC_LABEL
+        # Publish the masks with their CT: a rejected mask or failed generation must leave
+        # no output that blocks a rerun or sits beside an earlier run's CT.
         publish({
+            **(stage_writes or {}),
+            prepared: lambda staged: write_volume(
+                staged, mask_data, mask_affine, dtype=mask_data.dtype.type
+            ),
+            output / _MASK_QC: receipt.write,
             ct_target: lambda staged: write_volume(staged, hu_host[0, 0], affine, dtype=np.float32),
             label_target: lambda staged: write_volume(
                 staged, export_labels[0, 0], affine, dtype=mask_data.dtype.type
@@ -1442,7 +1264,7 @@ def _run_paired(
     started = time.perf_counter()
     mask_output = output.joinpath(*_MASK_STAGE_DIR)
     lineage = derive_seed_lineage(options.seed)
-    mask_stage = _run_paired_mask_stage(
+    mask_stage, conditioning_qc, stage_writes = _run_paired_mask_stage(
         output=mask_output,
         mask_weights_dir=mask_weights_dir,
         label_dict_path=label_dict_path,
@@ -1452,15 +1274,20 @@ def _run_paired(
     )
     ct_options = _from_mask_stage_options(options, lineage.ct)
     conditioning_mask = mask_stage["outputs"]["conditioning_mask"]
-    ct_stage = _run_from_mask(
-        output=output,
-        weights_dir=weights_dir,
-        mask_path=conditioning_mask,
-        options=ct_options,
-        seed=lineage.ct,
-        output_anatomy=options.anatomy,
-        mask_from_model=True,
-    )
+    with TemporaryDirectory(prefix="mlx-generate-ctmr-") as scratch:
+        mask_path = Path(scratch) / _CONDITIONING_MASK
+        stage_writes[conditioning_mask](mask_path)
+        ct_stage = _run_from_mask(
+            output=output,
+            weights_dir=weights_dir,
+            mask_path=mask_path,
+            options=ct_options,
+            seed=lineage.ct,
+            output_anatomy=options.anatomy,
+            mask_from_model=True,
+            conditioning_qc=conditioning_qc,
+            stage_writes=stage_writes,
+        )
     outputs = {
         **ct_stage["outputs"],
         "conditioning_mask_qc": ct_stage["outputs"]["mask_qc"],
@@ -1476,6 +1303,10 @@ def _run_paired(
         "mask_qc": mask_stage["artifacts"]["mask_qc"],
     }
     details: JsonObject = dict(ct_stage["details"])
+    details["peak_memory_bytes"] = max(
+        cast(int, details["peak_memory_bytes"]),
+        cast(int, mask_stage["details"]["peak_memory_bytes"]),
+    )
     for role, labels in (
         ("generated_mask", mask_stage["details"]["labels"]),
         ("conditioning_mask", mask_stage["details"]["conditioning_labels"]),
@@ -1516,16 +1347,15 @@ def _run_paired_mask_stage(
     size_database_path: Path,
     options: _Options,
     seed: int,
-) -> RunResult[Path]:
-    """Sample a mask with the learned model, post-process it, run structural QC and write it.
+) -> tuple[RunResult[Path], MaisiMaskQcReceipt, _Writes]:
+    """Sample a mask with the learned model, post-process it and run structural QC.
 
-    Writes the generated mask (requested anatomy kept, other anatomy folded into
-    body 200), the conditioning mask (full post-processed map) and the QC receipt.
-    A mask that fails structural QC raises ``ModelExecutionError`` after both masks
-    and the receipt are written.
+    Returns writers for the generated mask (requested anatomy kept, other anatomy
+    folded into body 200), the conditioning mask (full post-processed map) and the QC
+    receipt. The CT stage publishes them with its outputs and reuses the full map's
+    receipt.
     """
 
-    output.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
     mask_path = output / _GENERATED_MASK
     conditioning_path = output / _CONDITIONING_MASK
@@ -1548,7 +1378,7 @@ def _run_paired_mask_stage(
 
         vae_weights: dict[str, Array] = {}
         with bounded_cache_limit(mx):
-            mx.reset_peak_memory()
+            reset_peak_memory(mx)
             try:
                 latent, scale_factor = _sample_owned_mask_latent(
                     mask_weights_dir, mx, controls.anatomy_size, options=options, seed=seed,
@@ -1590,19 +1420,22 @@ def _run_paired_mask_stage(
             raise InvalidInputError(
                 f"paired mask shape {host_labels.shape} != target {target_shape}"
             )
-        publish({
+        receipt = validate_maisi_mask(
+            host_labels, spacing=target_spacing, orientation=MASK_ORIENTATION,
+            anatomy=options.anatomy,
+        )
+        receipt.require_valid()
+        conditioning_qc = validate_maisi_mask(
+            processed_labels, spacing=target_spacing, orientation=MASK_ORIENTATION,
+        )
+        conditioning_qc.require_valid()
+        writes: _Writes = {
             conditioning_path: lambda staged: write_volume(
                 staged, processed_labels, affine, dtype=np.int16
             ),
             mask_path: lambda staged: write_volume(staged, host_labels, affine, dtype=np.int16),
-        })
-        receipt = validate_write_and_require_maisi_mask(
-            qc_path,
-            host_labels,
-            spacing=target_spacing,
-            orientation=MASK_ORIENTATION,
-            anatomy=options.anatomy,
-        )
+            qc_path: receipt.write,
+        }
         peak = mx.get_peak_memory()
     except (AssetNotReadyError, MissingDependencyError):
         raise
@@ -1634,7 +1467,7 @@ def _run_paired_mask_stage(
             "peak_memory_bytes": peak,
             "mask_weights_path": mask_weights_dir.as_posix(),
         },
-    }
+    }, conditioning_qc, writes
 
 
 def parse_options(
@@ -1649,7 +1482,7 @@ def parse_options(
     sliding_window_overlap: float | None,
     autoencoder_tp_num_splits: int | None,
 ) -> _Options:
-    """Validate the CT-mode options and return them normalized.
+    """Validate the generation options and return them normalized.
 
     Anatomy names are resolved to canonical MAISI names; ``anatomy_size`` maps names
     to scales (see ``NvGenerateAnatomySize``). Step counts are 1..1000,
@@ -1670,8 +1503,10 @@ def parse_options(
             "MLX NV-Generate-CT generation_mode must be paired or from_mask; "
             f"got {generation_mode!r}"
         )
-    if isinstance(anatomy, str) or not all(
-        isinstance(cast(object, value), str) for value in anatomy
+    if (
+        isinstance(anatomy, str)
+        or not isinstance(cast(object, anatomy), Sequence)
+        or not all(isinstance(cast(object, value), str) for value in anatomy)
     ):
         raise InvalidInputError("NV-Generate-CT anatomy must be a list of names")
     if any(not value.strip() for value in anatomy):
@@ -1693,7 +1528,9 @@ def parse_options(
     if controlled and not set(controlled).issubset(normalized):
         raise InvalidInputError("NV-Generate-CT anatomy must include every anatomy-size target")
     if isinstance(cast(object, seed), bool) or not isinstance(cast(object, seed), int) or seed < 0:
-        raise InvalidInputError("NV-Generate-CT seed must be a non-negative integer")
+        raise InvalidInputError("NV-Generate seed must be a non-negative integer")
+    if seed >= 2**64:
+        raise InvalidInputError("NV-Generate seed must be less than 2**64")
     for field, value in (
         ("num_inference_steps", num_inference_steps),
         ("mask_generation_num_inference_steps", mask_generation_num_inference_steps),
@@ -1702,11 +1539,11 @@ def parse_options(
         if value is not None and (
             isinstance(cast(object, value), bool) or not isinstance(cast(object, value), int)
         ):
-            raise InvalidInputError(f"NV-Generate-CT {field} must be an integer")
+            raise InvalidInputError(f"NV-Generate {field} must be an integer")
         if value is not None and value <= 0:
-            raise InvalidInputError(f"NV-Generate-CT {field} must be positive")
+            raise InvalidInputError(f"NV-Generate {field} must be positive")
     if num_inference_steps is not None and num_inference_steps > 1000:
-        raise InvalidInputError("NV-Generate-CT num_inference_steps must be in 1..1000")
+        raise InvalidInputError("NV-Generate num_inference_steps must be in 1..1000")
     if (
         mask_generation_num_inference_steps is not None
         and mask_generation_num_inference_steps > 1000
@@ -1716,19 +1553,26 @@ def parse_options(
         )
     if autoencoder_tp_num_splits not in {None, 1, 2, 4, 8, 16}:
         raise InvalidInputError(
-            "NV-Generate-CT autoencoder_tp_num_splits must be 1, 2, 4, 8, or 16"
+            "NV-Generate autoencoder_tp_num_splits must be 1, 2, 4, 8, or 16"
         )
     window: tuple[int, int, int] | None = None
     if sliding_window_size is not None:
-        values = tuple(sliding_window_size)
+        if isinstance(sliding_window_size, bytes):
+            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
+        try:
+            values = tuple(sliding_window_size)
+        except TypeError as exc:
+            raise InvalidInputError(
+                "NV-Generate sliding_window_size must be three integers"
+            ) from exc
         if len(values) != 3 or any(
             isinstance(cast(object, value), bool) or not isinstance(cast(object, value), int)
             for value in values
         ):
-            raise InvalidInputError("NV-Generate-CT sliding_window_size must be three integers")
+            raise InvalidInputError("NV-Generate sliding_window_size must be three integers")
         if any(value <= 0 or value % 16 for value in values):
             raise InvalidInputError(
-                "NV-Generate-CT sliding-window dimensions must be positive multiples of 16"
+                "NV-Generate sliding-window dimensions must be positive multiples of 16"
             )
         window = (values[0], values[1], values[2])
     overlap: float | None = None
@@ -1736,11 +1580,11 @@ def parse_options(
         if isinstance(cast(object, sliding_window_overlap), bool) or not isinstance(
             cast(object, sliding_window_overlap), int | float
         ):
-            raise InvalidInputError("NV-Generate-CT sliding_window_overlap must be a number")
+            raise InvalidInputError("NV-Generate sliding_window_overlap must be a number")
         overlap = float(sliding_window_overlap)
         if not 0.0 <= overlap < 1.0:
             raise InvalidInputError(
-                "NV-Generate-CT sliding_window_overlap must be at least 0 and less than 1"
+                "NV-Generate sliding_window_overlap must be at least 0 and less than 1"
             )
     if generation_mode == "from_mask":
         if normalized or sizes:
@@ -1752,6 +1596,10 @@ def parse_options(
     else:
         if not normalized:
             raise InvalidInputError("paired generation requires a nonempty anatomy selection")
+        if not sizes and mask_generation_num_inference_steps is not None:
+            raise InvalidInputError(
+                "mask_generation_num_inference_steps requires learned paired CT with anatomy_size"
+            )
     return _Options(
         generation_mode=generation_mode,
         anatomy=normalized,
@@ -1805,7 +1653,7 @@ def options_payload(options: _Options) -> JsonObject:
         "num_inference_steps": options.num_inference_steps or 30,
         "mask_generation_num_inference_steps": (
             None
-            if options.generation_mode == "from_mask"
+            if not options.anatomy_size
             else options.mask_generation_num_inference_steps or 1000
         ),
         "sliding_window_size": list(options.sliding_window_size or DEFAULT_ROI_SIZE),
@@ -1849,32 +1697,20 @@ def _child_seed(root_seed: int, stage: str) -> int:
     return int.from_bytes(digest[:4], "big") & 0x7FFF_FFFF
 
 
-def prepare_maisi_mask(source: Path, destination: Path) -> MaskFacts:
-    """Validate decoded MAISI labels and save their canonical RAS copy in millimeters.
+def _read_maisi_mask(source: Path) -> tuple[HostArray, Float64Array, MaskFacts]:
+    """Validate a MAISI mask and return its canonical RAS labels, affine and facts.
 
-    Normalize spatial units, including affine translations and coded forms, without
-    resampling. Unspecified spatial units retain the established mm interpretation.
-    The copy at ``destination`` has its axes permuted or flipped to RAS and an
-    integer dtype (exactly integer-valued floating-point labels become uint8).
-    Validate the decoded labels before narrowing their dtype.
-    Returns the canonical ``shape``, header ``spacing`` (mm) and the sorted unique
-    ``labels``.
+    Spatial units, including affine translations and coded forms, are normalized to
+    millimeters without resampling; unspecified units are read as millimeters. Axes
+    are permuted or flipped to RAS. Labels are validated before exactly integer-valued
+    floating-point labels are narrowed to uint8. The facts are the canonical ``shape``,
+    header ``spacing`` (mm) and the sorted unique ``labels``. Nothing is written, so a
+    caller can apply further checks before saving.
 
     Raises:
         InvalidInputError: If the file is unreadable or not 3D, the grid or spacing
             is outside the MAISI mask contract, or the labels are non-integral,
             outside 0..132 plus 200, or lack body label 200.
-    """
-
-    data, affine, facts = _read_maisi_mask(source)
-    publish({destination: lambda staged: write_volume(staged, data, affine, dtype=data.dtype.type)})
-    return facts
-
-
-def _read_maisi_mask(source: Path) -> tuple[HostArray, Float64Array, MaskFacts]:
-    """Validate a MAISI mask as ``prepare_maisi_mask`` does and return its canonical arrays.
-
-    Nothing is written, so a caller can apply further checks before saving.
     """
     volume = read_volume(source, role="MAISI mask", dtype=None)
     ornt = orientation_transform(volume.affine, "RAS")
@@ -2227,10 +2063,21 @@ def _with_mask_geometry(
         return options
     if options.anatomy_size and body_regions:
         raise InvalidInputError("body_regions cannot be combined with anatomy_size controls")
+    if (
+        isinstance(body_regions, str)
+        or not isinstance(cast(object, body_regions), Sequence)
+        or not all(isinstance(cast(object, region), str) for region in body_regions)
+    ):
+        raise InvalidInputError("body_regions must be a list of names")
     try:
-        normalize_body_region_indices(body_regions)
         shape = tuple(output_size) if output_size is not None else _MASK_SHAPE
         spacing = tuple(spacing_mm) if spacing_mm is not None else MASK_SPACING_MM
+    except TypeError as error:
+        raise InvalidInputError(
+            "output_size and spacing_mm must each have three values"
+        ) from error
+    try:
+        normalize_body_region_indices(body_regions)
         if len(shape) != 3 or len(spacing) != 3:
             raise ValueError("output_size and spacing_mm must have three values")
         if any(isinstance(v, bool) or not isinstance(cast(object, v), int) for v in shape):
@@ -2276,11 +2123,6 @@ def _set_paired_role_metadata(
     )
 
 
-def _write_geometry_mask(path: Path, labels: HostArray, affine: Float64Array) -> None:
-    """Write categorical mask values atomically with the supplied affine."""
-    publish({path: lambda staged: write_volume(staged, labels, affine, dtype=np.int16)})
-
-
 def _run_archive_paired(
     output: Path,
     weights_dir: Path,
@@ -2304,28 +2146,35 @@ def _run_archive_paired(
         )
     except (OSError, ValueError) as error:
         raise InvalidInputError(f"MAISI archive mask selection failed: {error}") from error
-    labels = augment_archive_mask(labels, seed=lineage.mask)
     stage = output.joinpath(*_MASK_STAGE_DIR)
     conditioning = stage / _CONDITIONING_MASK
-    _write_geometry_mask(conditioning, labels, affine)
     qc = stage / _MASK_QC
-    receipt = validate_write_and_require_maisi_mask(
-        qc,
-        labels,
-        spacing=geometry.spacing,
-        orientation=MASK_ORIENTATION,
-        anatomy=options.anatomy,
-    )
+    try:
+        labels = augment_archive_mask(labels, seed=lineage.mask)
+        receipt = validate_maisi_mask(
+            labels, spacing=geometry.spacing, orientation=MASK_ORIENTATION, anatomy=options.anatomy,
+        )
+        receipt.require_valid()
+        stage_writes: _Writes = {
+            conditioning: lambda staged: write_volume(staged, labels, affine, dtype=np.int16),
+            qc: receipt.write,
+        }
+    except _RUNTIME_ERRORS as error:
+        raise ModelExecutionError(f"MAISI archive mask generation failed: {error}") from error
     ct_options = _from_mask_stage_options(options, lineage.ct)
-    ct = _run_from_mask(
-        output=output,
-        weights_dir=weights_dir,
-        mask_path=conditioning,
-        options=ct_options,
-        seed=lineage.ct,
-        output_anatomy=options.anatomy,
-        mask_from_model=True,
-    )
+    with TemporaryDirectory(prefix="mlx-generate-ctmr-") as scratch:
+        mask_path = Path(scratch) / _CONDITIONING_MASK
+        stage_writes[conditioning](mask_path)
+        ct = _run_from_mask(
+            output=output,
+            weights_dir=weights_dir,
+            mask_path=mask_path,
+            options=ct_options,
+            seed=lineage.ct,
+            output_anatomy=options.anatomy,
+            mask_from_model=True,
+            stage_writes=stage_writes,
+        )
     unique_labels = np.unique(labels).tolist()
     details: JsonObject = dict(ct["details"])
     _set_paired_role_metadata(
@@ -2386,36 +2235,21 @@ def _required_argument(value: _PathArg | None, name: str, mode: str) -> _PathArg
     return value
 
 
-def _from_mask_outputs(output: Path) -> dict[str, Path]:
-    """Return expected output paths for CT generation from a mask."""
-    return {
-        "image": output / _SYNTHETIC_CT,
-        "target_mask": output / _SYNTHETIC_LABEL,
-        "prepared_mask": output / _PREPARED_MASK,
-        "mask_qc": output / _MASK_QC,
+def _ct_outputs(options: _Options) -> dict[str, str]:
+    """Plan only the files written by the selected CT mode."""
+    outputs = {
+        "image": _SYNTHETIC_CT,
+        "target_mask": _SYNTHETIC_LABEL,
+        "prepared_mask": _PREPARED_MASK,
+        "mask_qc": _MASK_QC,
     }
-
-
-def _paired_outputs(output: Path) -> dict[str, Path]:
-    """Return expected output paths for paired mask and CT generation."""
-    stage = output.joinpath(*_MASK_STAGE_DIR)
-    return {
-        **_from_mask_outputs(output),
-        "generated_mask": stage / _GENERATED_MASK,
-        "conditioning_mask": stage / _CONDITIONING_MASK,
-        "stage_mask_qc": stage / _MASK_QC,
-    }
-
-
-def refuse_existing(output: Path, outputs: Mapping[str, Path], *, overwrite: bool) -> None:
-    """Raise ``InvalidInputError`` if any planned output exists and ``overwrite`` is false."""
-    if overwrite:
-        return
-    existing = [path for path in outputs.values() if path.exists()]
-    if existing:
-        raise InvalidInputError(
-            f"{existing[0]} already exists in {output}; pass overwrite=true to replace outputs"
-        )
+    if options.generation_mode == "paired":
+        stage = Path(*_MASK_STAGE_DIR)
+        outputs["conditioning_mask"] = str(stage / _CONDITIONING_MASK)
+        outputs["stage_mask_qc"] = str(stage / _MASK_QC)
+        if options.anatomy_size:
+            outputs["generated_mask"] = str(stage / _GENERATED_MASK)
+    return outputs
 
 
 def _posix(outputs: Mapping[str, Path]) -> dict[str, str]:
@@ -2431,7 +2265,6 @@ __all__ = [
     "derive_seed_lineage",
     "options_payload",
     "output_label_table",
-    "prepare_maisi_mask",
     "run",
     "validate_output_pair",
 ]

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mlx-generate-ctmr"
-version = "0.10.0"
+version = "0.11.0"
 description = "Generate synthetic 3D CT and MRI on Apple Silicon with NVIDIA NV-Generate and native MLX"
 readme = "README.md"
 classifiers = [
@@ -41,9 +41,9 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.10,<0.4",
+  "medmlx-core[nifti]>=0.3.14,<0.4",
   # Compatible MLX 0.32 release range for Apple Silicon inference and reviewer validation.
-  "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
+  "mlx>=0.32.5,<0.34; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
   "safetensors>=0.8,<1",
@@ -57,7 +57,7 @@ mlx-generate-ctmr-mr-brain = "mlx_generate_ctmr.medmlx:MR_BRAIN_MODEL"
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.10.0/README.md"
+Documentation = "https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.11.0/README.md"
 Repository = "https://github.com/MedMLX/mlx-generate-ctmr"
 Issues = "https://github.com/MedMLX/mlx-generate-ctmr/issues"
 Weights = "https://huggingface.co/MedMLX/mlx-generate-ctmr"

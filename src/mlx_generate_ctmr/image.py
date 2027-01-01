@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -137,41 +137,80 @@ def guided_velocity(
     """
     if guidance_execution not in ("batched", "sequential"):
         raise ValueError("guidance_execution must be 'batched' or 'sequential'")
-    t = mx.full((int(state.shape[0]),), float(timestep), dtype=mx.float32)
-    if guidance_scale == 0.0:
+    velocity = _guidance(
+        batch=int(state.shape[0]), classes=class_labels, spacing=spacing, unet_weights=weights,
+        unet_constructor=constructor, mx=mx, guidance=guidance_scale,
+        guidance_execution=guidance_execution, use_compile=False,
+    )
+    return velocity(state, timestep)
+
+
+def _guidance(
+    *, batch: int, classes: Array, spacing: Array, unet_weights: Mapping[str, Array],
+    unet_constructor: RflowConstructor, mx: MlxRuntime, guidance: float,
+    guidance_execution: str, use_compile: bool,
+) -> Callable[[Array, float], Array]:
+    """Bind the appropriate guidance passes once for a complete trajectory."""
+    def _single_pass(state: Array, t: Array, cls: Array) -> Array:
         return denoise_unet_ncdhw(
             state,
             t,
-            class_labels,
+            cls,
             spacing,
-            weights,
-            constructor=constructor,
+            unet_weights,
+            constructor=unet_constructor,
             mx=mx,
         )[1]
-    if guidance_execution == "sequential":
-        conditional = denoise_unet_ncdhw(
-            state, t, class_labels, spacing, weights, constructor=constructor, mx=mx,
-        )[1]
-        mx.eval(conditional)
-        unconditional = denoise_unet_ncdhw(
-            state, t, mx.zeros_like(class_labels), spacing, weights,
-            constructor=constructor, mx=mx,
-        )[1]
-        mx.eval(unconditional)
-        return unconditional + guidance_scale * (conditional - unconditional)
-    batch = int(state.shape[0])
-    classes = mx.concatenate([class_labels, mx.zeros_like(class_labels)])
-    _, velocity = denoise_unet_ncdhw(
-        mx.concatenate([state, state]),
-        mx.concatenate([t, t]),
-        classes,
-        mx.concatenate([spacing, spacing]),
-        weights,
-        constructor=constructor,
-        mx=mx,
-    )
-    conditional, unconditional = velocity[:batch], velocity[batch:]
-    return unconditional + guidance_scale * (conditional - unconditional)
+
+    def _batched_guided(state: Array, t: Array) -> Array:
+        t_pair = mx.concatenate([t, t])
+        cls_pair = mx.concatenate([classes, mx.zeros_like(classes)])
+        sp_pair = mx.concatenate([spacing, spacing])
+        _, out = denoise_unet_ncdhw(
+            mx.concatenate([state, state]),
+            t_pair,
+            cls_pair,
+            sp_pair,
+            unet_weights,
+            constructor=unet_constructor,
+            mx=mx,
+        )
+        conditional, unconditional = out[:batch], out[batch:]
+        return unconditional + guidance * (conditional - unconditional)
+
+    if guidance == 0.0:
+        def _unguided(state: Array, t: Array) -> Array:
+            return _single_pass(state, t, classes)
+
+        step_fn = mx.compile(_unguided) if use_compile else _unguided
+
+        def velocity(state: Array, timestep: float) -> Array:
+            """Compute unguided image diffusion velocity for one timestep."""
+            t = mx.full((batch,), float(timestep), dtype=mx.float32)
+            return step_fn(state, t)
+
+    elif guidance_execution == "sequential":
+        pass_fn = mx.compile(_single_pass) if use_compile else _single_pass
+        uncond_classes = mx.zeros_like(classes)
+
+        def velocity(state: Array, timestep: float) -> Array:
+            """Compute sequential guided image diffusion velocity for one timestep."""
+            t = mx.full((batch,), float(timestep), dtype=mx.float32)
+            conditional = pass_fn(state, t, classes)
+            mx.eval(conditional)
+            unconditional = pass_fn(state, t, uncond_classes)
+            mx.eval(unconditional)
+            return unconditional + guidance * (conditional - unconditional)
+
+    else:
+        step_fn = mx.compile(_batched_guided) if use_compile else _batched_guided
+
+        def velocity(state: Array, timestep: float) -> Array:
+            """Compute batched guided image diffusion velocity for one timestep."""
+            t = mx.full((batch,), float(timestep), dtype=mx.float32)
+            return step_fn(state, t)
+
+    return velocity
 
 
 def _prepare_latent(
@@ -292,65 +331,11 @@ def sample_image_latent_ncdhw(
         exact=arith is fast_fp32,
     )
 
-    def _single_pass(state: Array, t: Array, cls: Array) -> Array:
-        return denoise_unet_ncdhw(
-            state,
-            t,
-            cls,
-            spacing,
-            unet_weights,
-            constructor=unet_constructor,
-            mx=mx,
-        )[1]
-
-    def _batched_guided(state: Array, t: Array) -> Array:
-        t_pair = mx.concatenate([t, t])
-        cls_pair = mx.concatenate([classes, mx.zeros_like(classes)])
-        sp_pair = mx.concatenate([spacing, spacing])
-        _, out = denoise_unet_ncdhw(
-            mx.concatenate([state, state]),
-            t_pair,
-            cls_pair,
-            sp_pair,
-            unet_weights,
-            constructor=unet_constructor,
-            mx=mx,
-        )
-        conditional, unconditional = out[:batch], out[batch:]
-        return unconditional + guidance * (conditional - unconditional)
-
-    if guidance == 0.0:
-        def _unguided(state: Array, t: Array) -> Array:
-            return _single_pass(state, t, classes)
-
-        step_fn = mx.compile(_unguided) if use_compile else _unguided
-
-        def velocity(state: Array, timestep: float) -> Array:
-            """Compute unguided image diffusion velocity for one timestep."""
-            t = mx.full((batch,), float(timestep), dtype=mx.float32)
-            return step_fn(state, t)
-
-    elif guidance_execution == "sequential":
-        pass_fn = mx.compile(_single_pass) if use_compile else _single_pass
-        uncond_classes = mx.zeros_like(classes)
-
-        def velocity(state: Array, timestep: float) -> Array:
-            """Compute sequential guided image diffusion velocity for one timestep."""
-            t = mx.full((batch,), float(timestep), dtype=mx.float32)
-            conditional = pass_fn(state, t, classes)
-            mx.eval(conditional)
-            unconditional = pass_fn(state, t, uncond_classes)
-            mx.eval(unconditional)
-            return unconditional + guidance * (conditional - unconditional)
-
-    else:
-        step_fn = mx.compile(_batched_guided) if use_compile else _batched_guided
-
-        def velocity(state: Array, timestep: float) -> Array:
-            """Compute batched guided image diffusion velocity for one timestep."""
-            t = mx.full((batch,), float(timestep), dtype=mx.float32)
-            return step_fn(state, t)
-
+    velocity = _guidance(
+        batch=batch, classes=classes, spacing=spacing, unet_weights=unet_weights,
+        unet_constructor=unet_constructor, mx=mx, guidance=guidance,
+        guidance_execution=guidance_execution, use_compile=use_compile,
+    )
     started = time.perf_counter()
     final = sample_rflow(hidden, velocity, timesteps, mx=mx)
     rflow_s = time.perf_counter() - started

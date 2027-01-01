@@ -13,15 +13,15 @@ from medmlx_core.ops import as_fp32
 from monai.apps.generation.maisi.networks.diffusion_model_unet_maisi import (
     DiffusionModelUNetMaisi,
 )
-
-from mlx_generate_ctmr import controlnet
-from mlx_generate_ctmr._arrays import as_numpy
-from mlx_generate_ctmr.maisi_mlx_feasibility import (
+from tolerances import (
     CONTROLNET_ATOL,
     CONTROLNET_RTOL,
     UNET_ATOL,
     UNET_RTOL,
 )
+
+from mlx_generate_ctmr import controlnet
+from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.unet import denoise_unet_ncdhw
 
 if TYPE_CHECKING:

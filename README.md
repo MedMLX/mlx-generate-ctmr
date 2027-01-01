@@ -7,7 +7,7 @@ Generate synthetic 3D CT and MRI scans with NVIDIA NV-Generate.
 [![PyPI](https://img.shields.io/pypi/v/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-generate-ctmr)](https://pypi.org/project/mlx-generate-ctmr/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-generate-ctmr.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.10.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.11.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/mlx-generate-ctmr)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -37,10 +37,13 @@ give the precision and settings of these measurements.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "mlx-generate-ctmr>=0.10.0"
+uv pip install "mlx-generate-ctmr>=0.11.0"
 ```
 
 ## Run
@@ -166,8 +169,7 @@ MRA output is of low quality.
   filters the candidates. Selected masks go through the upstream augmentation routes.
 
 Paired grids are 256×256×256 (the default) or 256×256×128, at 1.5 mm by default.
-Mask generation takes 1000 DDPM steps by default
-(`mask_generation_num_inference_steps`).
+Only learned masks use `mask_generation_num_inference_steps` (1000 DDPM steps by default).
 
 **CT intensity QC** is on by default.
 
@@ -181,10 +183,13 @@ Mask generation takes 1000 DDPM steps by default
 | Role | File |
 | --- | --- |
 | `image` | `synthetic_ct.nii.gz`, float32 HU in [-1000, 1000] |
-| `target_mask` | `synthetic_ct_label.nii.gz`, the conditioning labels |
-| `prepared_mask` | `input_mask_ras.nii.gz`, the conditioning mask in the closest canonical RAS |
-| `mask_qc` | `mask_qc.json`, the structural mask QC record |
-| `generated_mask`, `conditioning_mask` | Paired only: int16 label maps under `stages/mask/` |
+| `target_mask` | `synthetic_ct_label.nii.gz`. From-mask uses the conditioning labels after filling body holes. Paired runs keep the requested anatomy and fold other anatomy into body label 200. |
+| `prepared_mask` | `input_mask_ras.nii.gz`, the input in canonical RAS before any hole filling |
+| `mask_qc` | `mask_qc.json` for the generated mask in learned mode or the CT input mask otherwise |
+| `conditioning_mask` | Both paired modes condition the CT on the full int16 label map `stages/mask/conditioning_mask.nii.gz` |
+| `generated_mask` | Only learned mode returns the int16 label map `stages/mask/generated_mask.nii.gz` |
+| `conditioning_mask_qc` | CT input mask report in both paired modes. In archive mode this is the same file as `mask_qc`. |
+| `ct_intensity_qc` | `ct_intensity_qc.json` for the accepted attempt when intensity checks are enabled |
 
 The CT and its labels share the prepared mask's grid.
 
@@ -193,7 +198,7 @@ The CT and its labels share the prepared mask's grid.
 | Argument | Meaning |
 | --- | --- |
 | `output_dir` | Directory for the outputs; created when missing |
-| `seed` | Non-negative integer, default 0; paired CT derives the mask and CT seeds from it |
+| `seed` | Integer from 0 to 2⁶⁴ − 1, default 0; paired CT derives the mask and CT seeds from it |
 | `num_inference_steps` | 1 to 1000; default 30 |
 | `sliding_window_size`, `sliding_window_overlap`, `autoencoder_tp_num_splits` | VAE decode windows in latent voxels (multiples of 16), overlap, and split count (1, 2, 4, 8 or 16) |
 | `overwrite` | `False` by default, which refuses to replace existing outputs |
@@ -226,7 +231,8 @@ from mlx_generate_ctmr.maisi_mlx_from_mask import (
 )
 from mlx_generate_ctmr.weights import load_network
 
-weights = Path("mlx-generate-ctmr/mr/model.safetensors")
+# A downloaded copy of the model repository's mr/ folder.
+weights = Path("ctmr-weights/mr/model.safetensors")
 vae, _ = load_network(weights, network="vae", mx=mx, configuration="mr")
 unet, scale_factor = load_network(weights, network="unet", mx=mx, configuration="mr")
 
@@ -241,10 +247,8 @@ with precision_mode("source-fp32"), attention_memory_budget(512 * 1024**2):
 print(result.image.shape, result.affine)  # (1, 1, 128, 128, 128) int16 image
 ```
 
-- Other entry points include `mr.sample_mr_latent_ncdhw`, `unet.denoise_unet_ncdhw`,
-  `controlnet.controlnet_residuals_ncdhw`, `vae.decode_vae_ncdhw`,
-  `from_mask.sample_ct_from_mask_ncdhw`, `mask_ddpm.sample_mask_labels_ncdhw` and
-  `mask_postprocess.postprocess_mask`.
+- The [Python API reference](https://github.com/MedMLX/mlx-generate-ctmr/blob/main/docs/api.md)
+  lists the arguments and results of the MR, VAE, UNet, ControlNet and mask functions.
 - `load_network` takes `configuration="ct"`, `"mr"` or `"mr-brain"` and checks parameter
   keys, shapes, finite float32 values and the UNet scale factor.
 - The two context managers apply to a complete call in the current thread or task, not
@@ -254,11 +258,21 @@ print(result.image.shape, result.affine)  # (1, 1, 128, 128, 128) int16 image
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-generate-ctmr-ct`, `mlx-generate-ctmr-mr` and `mlx-generate-ctmr-mr-brain` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `generate` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
-medmlx describe mlx-generate-ctmr-ct
+uv tool install --python 3.13 "medmlx[generate,mcp]>=0.18.0"
+medmlx doctor mlx-generate-ctmr-mr-brain
+medmlx describe mlx-generate-ctmr-mr-brain
+```
+
+The generated T1 volume is `outputs/cli-brain/synthetic_mr_brain.nii.gz`.
+
+```sh
+medmlx run mlx-generate-ctmr-mr-brain modality=mri_t1 seed=0 output_dir=outputs/cli-brain
 ```
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.10.0/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.10.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. General-MR weights have noncommercial terms; CT component terms require publisher clarification.
+[Apache-2.0](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.11.0/LICENSE). See [third-party notices](https://github.com/MedMLX/mlx-generate-ctmr/blob/v0.11.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. General-MR weights have noncommercial terms; CT component terms require publisher clarification.
