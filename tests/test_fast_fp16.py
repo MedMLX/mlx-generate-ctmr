@@ -11,10 +11,9 @@ import pytest
 from fixture_parameters import load_fixture
 from numpy.typing import NDArray
 
-from mlx_generate_ctmr import decode, fast_fp16, fast_fp32, from_mask, mask_ddpm, mask_unet
+from mlx_generate_ctmr import decode, fast_fp16, fast_fp32, from_mask, mask_ddpm, mask_unet, vae
 from mlx_generate_ctmr.mask_decode import sliding_window_decode_mask_labels_ncdhw
-from mlx_generate_ctmr.mask_vae import decode_mask_vae_ncdhw
-from mlx_generate_ctmr.precision import precision_mode
+from mlx_generate_ctmr.precision import precision_mode, vae_arithmetic
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -360,13 +359,21 @@ def test_fast_fp16_networks_preserve_fp32_boundaries(
     mvae_w = {k: metal.array(v) for k, v in mvae_weights_np.items()}
     mvae_z = metal.array(mvae_inputs["z"])
     with precision_mode("fast-fp32"):
-        _, logits_32 = decode_mask_vae_ncdhw(
-            mvae_z, mvae_w, constructor=cast("VaeConstructor", mvae_ctor), mx=metal
+        _, logits_32 = vae.decode_vae_ncdhw(
+            mvae_z,
+            mvae_w,
+            constructor=cast("VaeConstructor", mvae_ctor),
+            mx=metal,
+            arithmetic=vae_arithmetic(),
         )
         metal.eval(logits_32)
     with precision_mode("fast-fp16"):
-        _, logits_16 = decode_mask_vae_ncdhw(
-            mvae_z, mvae_w, constructor=cast("VaeConstructor", mvae_ctor), mx=metal
+        _, logits_16 = vae.decode_vae_ncdhw(
+            mvae_z,
+            mvae_w,
+            constructor=cast("VaeConstructor", mvae_ctor),
+            mx=metal,
+            arithmetic=vae_arithmetic(),
         )
         metal.eval(logits_16)
     assert logits_16.dtype == metal.float32

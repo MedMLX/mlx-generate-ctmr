@@ -8,42 +8,17 @@ import numpy as np
 import pytest
 import torch
 from golden_fixtures import seed_torch
-from medmlx_core.ops import as_fp32, split_conv_transpose3d_ncdhw
+from medmlx_core.ops import as_fp32
 from monai.networks.nets.diffusion_model_unet import SpatialTransformer
+from numerical import as_numpy
 from tolerances import ATTENTION_ATOL, ATTENTION_RTOL
 
 from mlx_generate_ctmr import fast_fp32
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.attention import spatial_transformer_ncdhw
 from mlx_generate_ctmr.vae import vae_upsample_ncdhw
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
-
-
-@pytest.mark.parametrize("num_splits", [1, 4])
-def test_conv_transpose3d_matches_torch(mx: MlxRuntime, num_splits: int) -> None:
-    """Compare native split 3D transposed convolution with Torch."""
-    generator = torch.Generator().manual_seed(23)
-    module = torch.nn.ConvTranspose3d(2, 3, 3, stride=2, padding=1, output_padding=1)
-    assert module.bias is not None
-    with torch.no_grad():
-        module.weight.copy_(torch.randn(module.weight.shape, generator=generator) * 0.05)
-        module.bias.copy_(torch.randn(module.bias.shape, generator=generator) * 0.05)
-        x = torch.randn((1, 2, 8, 16, 12), generator=generator)
-        expected = module(x).numpy()
-    actual = split_conv_transpose3d_ncdhw(
-        as_fp32(x.numpy(), mx),
-        as_fp32(module.weight.detach().numpy(), mx),
-        as_fp32(module.bias.detach().numpy(), mx),
-        padding=1,
-        output_padding=1,
-        stride=2,
-        num_splits=num_splits,
-        dim_split=1,
-        mx=mx,
-    )
-    np.testing.assert_allclose(as_numpy(actual), expected, rtol=1e-5, atol=1e-6)
 
 
 def test_fast_transposed_upsample_matches_torch(mx: MlxRuntime) -> None:

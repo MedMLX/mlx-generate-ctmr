@@ -9,30 +9,12 @@ from typing import Final
 
 from mlx_generate_ctmr._records import Catalog
 from mlx_generate_ctmr.maisi_mlx_common import DESTINATION_DTYPE as DESTINATION_DTYPE
-from mlx_generate_ctmr.maisi_mlx_common import IDENTITY_WEIGHT_LAYOUTS as IDENTITY_WEIGHT_LAYOUTS
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_CONV3D_W as LAYOUT_CONV3D_W
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_EMBED_W as LAYOUT_EMBED_W
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_GN_AFFINE as LAYOUT_GN_AFFINE
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_LINEAR_W as LAYOUT_LINEAR_W
-from mlx_generate_ctmr.maisi_mlx_common import LAYOUT_VECTOR as LAYOUT_VECTOR
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_MONAI_REVISION as PINNED_MONAI_REVISION
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_MONAI_VERSION as PINNED_MONAI_VERSION
-from mlx_generate_ctmr.maisi_mlx_common import (
-    PINNED_NV_GENERATE_REVISION as PINNED_NV_GENERATE_REVISION,
-)
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_WEIGHTS_REPO as PINNED_WEIGHTS_REPO
-from mlx_generate_ctmr.maisi_mlx_common import PINNED_WEIGHTS_REVISION as PINNED_WEIGHTS_REVISION
 from mlx_generate_ctmr.maisi_mlx_common import (
     classify_torch_layout as _classify_torch_layout,
 )
 from mlx_generate_ctmr.maisi_mlx_common import (
     load_catalog_json,
 )
-from mlx_generate_ctmr.maisi_mlx_common import (
-    mlx_shape_for as _mlx_shape_for,
-)
-from mlx_generate_ctmr.maisi_mlx_common import parameter_count_of as parameter_count_of
-from mlx_generate_ctmr.maisi_mlx_common import source_pins as source_pins
 from mlx_generate_ctmr.maisi_mlx_common import validate_catalog as _validate_catalog
 
 LAYOUT_CONV_TRANSPOSE3D_W: Final = "maisi.layout.conv_transpose3d_w"
@@ -100,9 +82,3 @@ def classify_torch_layout(name: str, torch_shape: Sequence[int]) -> str:
         conv_transpose_names=CONV_TRANSPOSE3D_WEIGHT_NAMES,
         conv_transpose_layout=LAYOUT_CONV_TRANSPOSE3D_W,
     )
-
-
-def mlx_shape_for(layout: str, torch_shape: Sequence[int]) -> tuple[int, ...]:
-    """Return the destination shape after the named layout remap."""
-
-    return _mlx_shape_for(layout, torch_shape, conv_transpose_layout=LAYOUT_CONV_TRANSPOSE3D_W)

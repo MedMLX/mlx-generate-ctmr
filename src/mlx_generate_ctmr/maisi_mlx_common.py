@@ -93,27 +93,15 @@ def classify_torch_layout(
     )
 
 
-def mlx_shape_for(
-    layout: str,
-    torch_shape: Sequence[int],
-    *,
-    conv_transpose_layout: str | None = None,
-) -> tuple[int, ...]:
+def mlx_shape_for(layout: str, torch_shape: Sequence[int]) -> tuple[int, ...]:
     """Return the destination shape after the named layout remap."""
     allowed = IDENTITY_WEIGHT_LAYOUTS | {LAYOUT_CONV3D_W}
-    if conv_transpose_layout is not None:
-        allowed = allowed | {conv_transpose_layout}
     if layout not in allowed:
         raise InvalidInputError(f"unknown MAISI MLX layout {layout!r}")
     if layout == LAYOUT_CONV3D_W:
         if len(torch_shape) != 5:
             raise InvalidInputError(f"{layout} requires rank-5 [O,I,K]; got {list(torch_shape)}")
         out_c, in_c, k_d, k_h, k_w = (int(dim) for dim in torch_shape)
-        return (out_c, k_d, k_h, k_w, in_c)
-    if conv_transpose_layout is not None and layout == conv_transpose_layout:
-        if len(torch_shape) != 5:
-            raise InvalidInputError(f"{layout} requires rank-5 [I,O,K]; got {list(torch_shape)}")
-        in_c, out_c, k_d, k_h, k_w = (int(dim) for dim in torch_shape)
         return (out_c, k_d, k_h, k_w, in_c)
     return tuple(int(dim) for dim in torch_shape)
 

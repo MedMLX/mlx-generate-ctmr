@@ -10,9 +10,10 @@ import pytest
 import torch
 from _torch import DDPMSchedule, from_numpy
 from monai.networks.schedulers.ddpm import DDPMScheduler
+from numerical import as_numpy
 
-from mlx_generate_ctmr import mask_ddpm
-from mlx_generate_ctmr._arrays import HostArray, as_numpy
+from mlx_generate_ctmr import ddpm, mask_ddpm
+from mlx_generate_ctmr._arrays import HostArray
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -61,11 +62,16 @@ def test_ddpm_steps_match_monai_with_fixed_noise(
     sample, epsilon, noise = (value.astype(np.float32) for value in (sample, epsilon, noise))
     _fix_torch_noise(monkeypatch, iter([noise]))
     expected, _ = _monai().step(from_numpy(epsilon), timestep, from_numpy(sample))
-    masked, _ = mask_ddpm.ddpm_step(
+    schedule = mask_ddpm.build_mask_ddpm_schedule()
+    masked, _ = ddpm.ddpm_step_arrays(
         mx.array(epsilon),
         timestep,
         mx.array(sample),
-        mask_ddpm.build_mask_ddpm_schedule(),
+        schedule.betas,
+        schedule.alphas,
+        schedule.alphas_cumprod,
+        label="ddpm",
+        schedule_label="DDPM",
         mx=mx,
         noise=mx.array(noise),
     )

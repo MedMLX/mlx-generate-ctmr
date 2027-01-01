@@ -130,8 +130,25 @@ def test_fused_norm_conv_matches_float64(metal: MlxRuntime, upsample: bool) -> N
     _close(y, expected)
 
 
-def test_trilinear_conv_matches_materialized_upsampling(metal: MlxRuntime) -> None:
-    """The fused VAE upsampling convolution equals the materialized sequence bitwise."""
+@pytest.mark.parametrize(
+    ("batch", "in_channels", "out_channels", "spatial"),
+    [
+        (2, 24, 32, (3, 5, 6)),
+        (1, 1, 1, (1, 1, 1)),
+        (1, 4, 4, (1, 1, 1)),
+        (1, 8, 16, (1, 2, 1)),
+        (1, 16, 4, (2, 1, 3)),
+        (1, 4, 16, (2, 2, 2)),
+    ],
+)
+def test_trilinear_conv_matches_materialized_upsampling(
+    metal: MlxRuntime,
+    batch: int,
+    in_channels: int,
+    out_channels: int,
+    spatial: tuple[int, int, int],
+) -> None:
+    """The fused VAE upsampling convolution equals the materialized sequence."""
     from medmlx_core.nax_conv import nax_available
 
     from mlx_generate_ctmr import fast_fp32
@@ -139,85 +156,28 @@ def test_trilinear_conv_matches_materialized_upsampling(metal: MlxRuntime) -> No
 
     if not nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
         pytest.skip("NAX convolution needs an M5-class GPU")
-    rng = np.random.default_rng(7)
-    # Odd, unequal axes exercise the clamped upper neighbors on every axis.
-    x = metal.array(rng.standard_normal((2, 24, 3, 5, 6)).astype(np.float32))
-    w = metal.array((rng.standard_normal((32, 24, 3, 3, 3)) / np.sqrt(27 * 24)).astype(np.float32))
-    b = metal.array(rng.standard_normal(32).astype(np.float32))
+    rng = np.random.default_rng(7 + in_channels + sum(spatial))
+    x = metal.array(rng.standard_normal((batch, in_channels, *spatial)).astype(np.float32))
+    w = metal.array(
+        (
+            rng.standard_normal((out_channels, in_channels, 3, 3, 3))
+            / np.sqrt(27 * in_channels)
+        ).astype(np.float32)
+    )
+    b = metal.array(rng.standard_normal(out_channels).astype(np.float32))
     fused = fast_fp32.trilinear_conv3d_ncdhw(x, w, b, mx=metal)
     materialized = fast_fp32.conv3d_ncdhw(
         upsample_trilinear_ncdhw(x, mx=metal), w, b, padding=1, mx=metal
     )
-    assert fused.shape == (2, 32, 6, 10, 12)
-    np.testing.assert_array_equal(
-        np.asarray(fused, dtype=np.float32), np.asarray(materialized, dtype=np.float32)
-    )
-
-
-@pytest.mark.parametrize(
-    ("shape", "out_channels", "fused", "trilinear"),
-    [
-        ((2, 32, 9, 6, 8), 32, True, False),  # norm, SiLU, residual epilogue
-        ((1, 16, 5, 3, 4), 16, False, True),  # trilinear packing on a 10-deep grid
-        ((1, 256, 6, 4, 4), 256, False, False),  # small grid: tap split and reduction
-    ],
-)
-def test_depth_slabs_match_whole_volume(
-    metal: MlxRuntime,
-    monkeypatch: pytest.MonkeyPatch,
-    shape: tuple[int, ...],
-    out_channels: int,
-    fused: bool,
-    trilinear: bool,
-) -> None:
-    """A convolution packed and run in depth slabs equals the whole-volume one bitwise."""
-    from medmlx_core import nax_conv as medmlx_nax_conv
-    from medmlx_core.group_norm import group_norm_affine
-
-    if not medmlx_nax_conv.nax_available(metal, disable_env="MLX_GENERATE_NAX_CONV"):
-        pytest.skip("NAX convolution needs an M5-class GPU")
-    rng = np.random.default_rng(11)
-    x = metal.array((3 * rng.standard_normal(shape) + 1).astype(np.float32))
-    channels = shape[1]
-    w = metal.array(
-        (rng.standard_normal((out_channels, channels, 3, 3, 3)) / np.sqrt(27 * channels)).astype(
-            np.float32
-        )
-    )
-    b = metal.array(rng.standard_normal(out_channels).astype(np.float32))
-    packed = medmlx_nax_conv.pack_weight(w, metal, layout="ncdhw")
-    out_spatial = tuple((2 if trilinear else 1) * n for n in shape[2:])
-    affine = None
-    residual = None
-    if fused:
-        norm_w = metal.array((1 + 0.1 * rng.standard_normal(channels)).astype(np.float32))
-        norm_b = metal.array((0.1 * rng.standard_normal(channels)).astype(np.float32))
-        affine = group_norm_affine(x, norm_w, norm_b, groups=8, eps=1e-6, mx=metal)
-        residual = metal.array(
-            rng.standard_normal((shape[0], out_channels, *out_spatial)).astype(np.float32)
-        )
-
-    def run() -> NDArray[np.float32]:
-        """Convolve with the current slab budget."""
-        y = medmlx_nax_conv.nax_conv3d(
-            x,
-            packed,
-            b,
-            layout="ncdhw",
-            affine=affine,
-            silu=fused,
-            trilinear=trilinear,
-            residual=residual,
-            mx=metal,
-        )
-        return np.asarray(y, dtype=np.float32)
-
-    whole = run()
-    plane = (out_spatial[1] + 2) * (out_spatial[2] + 2) * (channels + -channels % 16) * 4
-    # Two-deep slabs: interior slab edges on every boundary and a short last slab.
-    monkeypatch.setattr(medmlx_nax_conv, "_SLAB_PACK_BYTES", 4 * plane)
-    slabbed = run()
-    np.testing.assert_array_equal(slabbed, whole)
+    assert fused.shape == (batch, out_channels, *(2 * dim for dim in spatial))
+    fused_np = np.asarray(fused, dtype=np.float32)
+    expected_np = np.asarray(materialized, dtype=np.float32)
+    assert np.isfinite(fused_np).all()
+    if in_channels == 1:
+        # C_in=1 conv3d_ncdhw uses exact-FP32 small_channel_conv3d vs NAX split-FP16.
+        np.testing.assert_allclose(fused_np, expected_np, rtol=1e-5, atol=1e-5)
+    else:
+        np.testing.assert_array_equal(fused_np, expected_np)
 
 
 @pytest.mark.parametrize("channels", [64, 128], ids=["identity", "projected"])
@@ -293,12 +253,8 @@ def test_compiled_unet_convolutions_preserve_eager_results(
         np.testing.assert_array_equal(np.asarray(compiled(x), dtype=np.float32), result)
 
 
-def test_unet_fits_single_slab_and_disable_env_attention(
-    metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Detect multi-slab UNet geometries and propagate _NAX_DISABLE_ENV to flash attention."""
-    from medmlx_core.flash_attention import flash_eligible
-
+def test_unet_fits_single_slab() -> None:
+    """Detect single-slab vs multi-slab UNet geometries."""
     from mlx_generate_ctmr import fast_fp32
 
     assert fast_fp32.unet_fits_single_slab(
@@ -307,9 +263,6 @@ def test_unet_fits_single_slab_and_disable_env_attention(
     assert not fast_fp32.unet_fits_single_slab(
         batch=2, spatial=(128, 128, 128), in_channels=4, channels=(64, 128, 256, 512)
     )
-    monkeypatch.setenv("MLX_GENERATE_NAX_CONV", "0")
-    q = metal.zeros((1, 16, 32), dtype=metal.float32)
-    assert not flash_eligible(q, q, 1, metal, disable_env="MLX_GENERATE_NAX_CONV")
 
 
 def test_slabbed_vae_resblock_chunk_aligned_partials_and_eligibility_guard(

@@ -9,8 +9,8 @@ import torch
 from golden_fixtures import seed_torch
 from medmlx_core.ops import as_fp32
 from monai.apps.generation.maisi.networks.autoencoderkl_maisi import AutoencoderKlMaisi
+from numerical import as_numpy
 
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.mask_decode import (
     sliding_window_decode_mask_labels_ncdhw,
     sliding_window_decode_mask_logits_ncdhw,

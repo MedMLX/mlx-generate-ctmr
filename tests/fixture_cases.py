@@ -6,8 +6,9 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, TypedDict, cast
 
 import numpy as np
+from numerical import as_numpy
 
-from mlx_generate_ctmr._arrays import NumericArray, as_numpy
+from mlx_generate_ctmr._arrays import NumericArray
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -38,9 +39,7 @@ def run_case(
     array = mx.array
     arrays = {key: array(value) for key, value in inputs.items()}
     state = {key: array(value) for key, value in weights.items()}
-    if kind in {"rflow", "mask_ddpm"}:
-        output = _schedules(kind, arrays, mx)
-    elif kind == "source_fp32":
+    if kind == "source_fp32":
         output = _arithmetic(arrays, mx)
     elif kind == "from_mask":
         output = _from_mask(inputs, arrays, state, config, mx)
@@ -66,7 +65,7 @@ def _networks(
     mx: MlxRuntime,
 ) -> dict[str, Array]:
     """Exercise the requested native network against recorded inputs."""
-    from mlx_generate_ctmr import controlnet, decode, mask_decode, mask_unet, mask_vae, unet, vae
+    from mlx_generate_ctmr import controlnet, decode, mask_decode, mask_unet, precision, unet, vae
 
     x, t = arrays["x"], arrays["timesteps"]
     output: dict[str, Array] = {}
@@ -83,7 +82,6 @@ def _networks(
             overlap=0.5,
             scale_factor=1.25,
         )
-        output["hu"] = decode.to_hu_ncdhw(output["decoded"], mx.ones_like(output["decoded"]), mx)
     elif kind == "mask_unet":
         context = mask_unet.anatomy_size_context(arrays["context"], mx=mx)
         output["embedding"], output["eps"] = mask_unet.denoise_mask_unet_ncdhw(
@@ -113,8 +111,12 @@ def _networks(
         )
         output.update({f"down_{i}": value for i, value in enumerate(down)})
     elif kind == "mask_decode":
-        output["post_quant"], output["logits"] = mask_vae.decode_mask_vae_ncdhw(
-            arrays["z"], state, constructor=cast("VaeConstructor", config), mx=mx
+        output["post_quant"], output["logits"] = vae.decode_vae_ncdhw(
+            arrays["z"],
+            state,
+            constructor=cast("VaeConstructor", config),
+            mx=mx,
+            arithmetic=precision.vae_arithmetic(),
         )
         output["tiled_logits"], output["labels"] = mask_decode.decode_mask_latent_to_labels_ncdhw(
             arrays["z"],
@@ -126,42 +128,6 @@ def _networks(
             scale_factor=1.25,
             mx=mx,
         )
-    return output
-
-
-def _schedules(
-    kind: str, arrays: dict[str, Array], mx: MlxRuntime
-) -> dict[str, Array | NumericArray]:
-    """Exercise the requested diffusion scheduler against recorded inputs."""
-    from mlx_generate_ctmr import mask_ddpm as ddpm
-    from mlx_generate_ctmr import rflow as scheduler
-
-    x = arrays["x"]
-    output: dict[str, Array | NumericArray] = {}
-    if kind == "rflow":
-        times, next_times = scheduler.set_timesteps_rflow(
-            num_inference_steps=7, input_img_size_numel=64
-        )
-        output.update(timesteps=times, next_timesteps=next_times)
-        output["step"], output["origin"], dt = scheduler.step_rflow(
-            x, x * 0.125, times[1], next_times[1]
-        )
-        output["dt"] = np.array(dt)
-        output["sample"] = scheduler.sample_rflow(
-            x, lambda current, step: current * 0.125 + step * 0.0001, times, mx=mx
-        )
-    elif kind == "mask_ddpm":
-        schedule = ddpm.build_mask_ddpm_schedule()
-        output.update(
-            betas=schedule.betas,
-            alphas=schedule.alphas,
-            alphas_cumprod=schedule.alphas_cumprod,
-            timesteps=schedule.timesteps,
-        )
-        for step in (999, 501, 0):
-            output[f"step_{step}"], output[f"origin_{step}"] = ddpm.ddpm_step(
-                x * 0.125, step, x, schedule, mx=mx, noise=arrays["noise"]
-            )
     return output
 
 

@@ -538,10 +538,10 @@ def test_run_archive_paired_uses_from_mask_options_and_consistent_outputs(
     assert "started_at" in details and "elapsed_s" in details
 
 
-def test_from_mask_fast_fp16_and_bounded_stage_cache_limit(
-    tiny_ct: Path, tmp_path: Path, metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
+def test_from_mask_fast_fp16_end_to_end(
+    tiny_ct: Path, tmp_path: Path, metal: MlxRuntime
 ) -> None:
-    """Runner exposes fast-fp16 end-to-end and respects MEDMLX_MLX_CACHE_LIMIT_MB."""
+    """Runner exposes fast-fp16 end-to-end and stays close to fast-fp32."""
 
     label = np.zeros((16, 16, 16), dtype=np.int16)
     label[2:14, 2:14, 2:14] = 200

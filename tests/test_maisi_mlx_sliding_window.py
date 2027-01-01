@@ -11,10 +11,10 @@ import torch
 from _torch import from_numpy
 from medmlx_core.ops import as_fp32
 from monai.inferers.inferer import SlidingWindowInferer
+from numerical import as_numpy
 from tolerances import VAE_ATOL, VAE_RTOL
 
 from mlx_generate_ctmr import decode
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.decode import (
     DEFAULT_OVERLAP,
     Z_SCALE,

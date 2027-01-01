@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from golden_fixtures import load_boundary, mlx_weights
 from medmlx_core.ops import as_fp32
+from numerical import as_numpy
 from tolerances import (
     ATTENTION_ATOL,
     ATTENTION_RTOL,
@@ -15,7 +16,6 @@ from tolerances import (
     RESIDUAL_RTOL,
 )
 
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.attention import spatial_attention_ncdhw
 from mlx_generate_ctmr.residual import residual_block_ncdhw
 

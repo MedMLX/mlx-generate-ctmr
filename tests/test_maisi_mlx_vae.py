@@ -2,37 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 import torch
-from golden_fixtures import load_boundary, mlx_weights, seed_torch
+from _torch import from_numpy
+from golden_fixtures import seed_torch
 from medmlx_core.ops import as_fp32
 from monai.apps.generation.maisi.networks.autoencoderkl_maisi import AutoencoderKlMaisi
+from numerical import as_numpy
 from real_mask import real_ct_image
 from tolerances import VAE_ATOL, VAE_RTOL
 
-from mlx_generate_ctmr._arrays import FloatArray, as_numpy
-from mlx_generate_ctmr.mask_vae import decode_mask_vae_ncdhw
+from mlx_generate_ctmr.precision import vae_arithmetic
 from mlx_generate_ctmr.vae import decode_vae_ncdhw
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
     from mlx_generate_ctmr._types import VaeConstructor
-
-torch_from_numpy = cast(Callable[[FloatArray], torch.Tensor], vars(torch)["from_numpy"])
-
-
-def test_vae_decode_matches_torch_golden(mx: MlxRuntime) -> None:
-    """Compare native VAE decode output with the Torch recording."""
-    manifest, arrays = load_boundary("vae")
-    z, weights = as_fp32(arrays["z"], mx), mlx_weights(arrays, mx)
-    post_quant, decoded = decode_vae_ncdhw(z, weights, constructor=manifest["constructor"], mx=mx)
-    for actual, key in ((post_quant, "post_quant"), (decoded, "decoded")):
-        np.testing.assert_allclose(as_numpy(actual), arrays[key], rtol=VAE_RTOL, atol=VAE_ATOL)
 
 
 @pytest.mark.parametrize("kind", ["ct", "mask"])
@@ -71,13 +60,20 @@ def test_vae_decode_matches_pinned_torch(mx: MlxRuntime, kind: str) -> None:
     with torch.no_grad():
         for parameter in module.parameters():
             parameter.normal_(0.0, 0.02)
-    image = torch.randn(1, 8, 16, 16, 16) if kind == "mask" else torch_from_numpy(real_ct_image(16))
+    image = torch.randn(1, 8, 16, 16, 16) if kind == "mask" else from_numpy(real_ct_image(16))
     with torch.inference_mode():
         latent, _sigma = module.encode(image)
+        expected_post_quant = module.post_quant_conv(latent)
         expected = module.decode(latent)
     weights = {name: as_fp32(value.numpy(), mx) for name, value in module.state_dict().items()}
-    decode = decode_mask_vae_ncdhw if kind == "mask" else decode_vae_ncdhw
-    _post_quant, decoded = decode(
-        as_fp32(latent.numpy(), mx), weights, constructor=constructor, mx=mx
+    post_quant, decoded = decode_vae_ncdhw(
+        as_fp32(latent.numpy(), mx),
+        weights,
+        constructor=constructor,
+        mx=mx,
+        arithmetic=vae_arithmetic(),
+    )
+    np.testing.assert_allclose(
+        as_numpy(post_quant), expected_post_quant.numpy(), rtol=VAE_RTOL, atol=VAE_ATOL
     )
     np.testing.assert_allclose(as_numpy(decoded), expected.numpy(), rtol=VAE_RTOL, atol=VAE_ATOL)

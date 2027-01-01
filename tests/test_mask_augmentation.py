@@ -31,7 +31,7 @@ def test_body_zoom_matches_source(seed: int) -> None:
 
 @pytest.mark.parametrize("index", range(5))
 @pytest.mark.parametrize("seed", [0, 7])
-def test_tumordeform_tumor_geometryation_matches_monai(index: int, seed: int) -> None:
+def test_tumor_deformation_matches_monai(index: int, seed: int) -> None:
     """Compare tumor deformation geometry with MONAI."""
     policy = TUMOR_AUGMENTATIONS[index]
     mask = real_liver_mask() == 26

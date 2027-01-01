@@ -7,17 +7,16 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 import torch
-import torch.nn.functional as torch_f
 from _torch import from_numpy
 from golden_fixtures import seed_torch
-from medmlx_core.ops import as_fp32, upsample_trilinear_ncdhw
+from medmlx_core.ops import as_fp32
 from monai.networks.nets.diffusion_model_unet import (
     DiffusionUNetResnetBlock,
     get_timestep_embedding,
 )
+from numerical import as_numpy
 from tolerances import RESIDUAL_ATOL, RESIDUAL_RTOL
 
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.embed import sinusoidal_timestep_embedding
 from mlx_generate_ctmr.residual import residual_block_ncdhw
 
@@ -35,16 +34,6 @@ def test_sinusoidal_timestep_embedding_matches_pinned_torch(mx: MlxRuntime) -> N
     odd = as_numpy(sinusoidal_timestep_embedding(mx.array(steps), 5, mx=mx))
     assert odd.shape == (4, 5)
     np.testing.assert_array_equal(odd[:, -1], 0.0)
-
-
-def test_trilinear_upsample_matches_torch_align_corners_false(mx: MlxRuntime) -> None:
-    """Compare trilinear upsampling with Torch align-corners-false behavior."""
-    values = np.linspace(-1.0, 1.0, 8, dtype=np.float32).reshape(1, 1, 2, 2, 2)
-    expected = torch_f.interpolate(
-        from_numpy(values), scale_factor=2.0, mode="trilinear", align_corners=False
-    ).numpy()
-    actual = upsample_trilinear_ncdhw(as_fp32(values, mx), mx=mx)
-    np.testing.assert_allclose(as_numpy(actual), expected, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize(

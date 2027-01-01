@@ -16,6 +16,7 @@ from monai.apps.generation.maisi.networks.controlnet_maisi import ControlNetMais
 from monai.apps.generation.maisi.networks.diffusion_model_unet_maisi import (
     DiffusionModelUNetMaisi,
 )
+from numerical import as_numpy
 from tolerances import (
     CONTROLNET_ATOL,
     CONTROLNET_RTOL,
@@ -23,7 +24,6 @@ from tolerances import (
     UNET_RTOL,
 )
 
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.controlnet import controlnet_residuals_ncdhw
 from mlx_generate_ctmr.unet import denoise_unet_ncdhw
 

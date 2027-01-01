@@ -14,8 +14,8 @@ from monai.apps.generation.maisi.networks.diffusion_model_unet_maisi import (
     DiffusionModelUNetMaisi,
 )
 from monai.networks.schedulers.rectified_flow import RFlowScheduler
+from numerical import as_numpy
 
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.image import sample_image_latent_ncdhw
 from mlx_generate_ctmr.maisi_mlx_from_mask import PRODUCTION_UNET_CONSTRUCTOR
 from mlx_generate_ctmr.mr import mr_timesteps, sample_mr_latent_ncdhw
