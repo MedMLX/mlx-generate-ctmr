@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from os import PathLike
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 from mlx_generate_ctmr._arrays import Float64Array, HostArray, NumericArray
@@ -213,6 +214,7 @@ MR_BRAIN_MODEL: Final[ModelDeclaration] = {
 }
 
 type _PathArg = str | PathLike[str]
+type _Writes = Mapping[Path, Callable[[Path], object]]
 type ConfigurationName = Literal["ct", "mr", "mr-brain"]
 type ModelId = Literal["mlx-generate-ctmr-ct", "mlx-generate-ctmr-mr", "mlx-generate-ctmr-mr-brain"]
 
@@ -588,7 +590,7 @@ def run(
             combined with anatomy-size controls.
         mask_database_path: Candidate-mask database for archive-based paired CT.
         mask_directory: Directory containing the candidate masks for archive-based paired CT.
-        seed: Nonnegative root seed; paired CT derives separate mask and CT seeds.
+        seed: Nonnegative root seed below 2**64; paired CT derives separate mask and CT seeds.
         num_inference_steps: Image-generation steps, 1..1000; None uses the default.
         mask_generation_num_inference_steps: Learned paired CT mask steps, 1..1000.
         sliding_window_size: Three positive multiples of 16 for latent decoding,
@@ -1049,13 +1051,15 @@ def _run_from_mask(
     output_anatomy: Sequence[str] = (),
     mask_from_model: bool = False,
     conditioning_qc: MaisiMaskQcReceipt | None = None,
+    stage_writes: _Writes | None = None,
 ) -> RunResult[Path]:
     """Run one explicit-MLX from-mask job and write the canonical CT/label pair.
 
     Supplied masks get an axial body-envelope hole fill before conditioning. A
     mask from the learned model (``mask_from_model``) is used unchanged, as the
     pinned source does: on the seed-0 capture the fill accounted for nearly all
-    mask disagreement with upstream.
+    mask disagreement with upstream. ``stage_writes`` holds a paired run's mask files,
+    published with this stage's outputs once the CT succeeds.
     """
 
     vae_ctor = cast("VaeConstructor", dict(PRODUCTION_VAE_CONSTRUCTOR))
@@ -1078,8 +1082,6 @@ def _run_from_mask(
         if mask_from_model:
             raise ModelExecutionError(f"NV-Generate-CT MLX failed: {exc}") from exc
         raise
-    # Write only an accepted mask: a rejected one must leave no output that
-    # blocks a corrected rerun into the same directory.
     label = np.asarray(mask_data, dtype=np.int16)[None, None, ...]
     raw_spacing = mask_facts["spacing"]
     spacing_mm = (float(raw_spacing[0]), float(raw_spacing[1]), float(raw_spacing[2]))
@@ -1090,12 +1092,6 @@ def _run_from_mask(
             label[0, 0], spacing=spacing_mm, orientation=MASK_ORIENTATION,
         )
         receipt.require_valid()
-        publish({
-            prepared: lambda staged: write_volume(
-                staged, mask_data, mask_affine, dtype=mask_data.dtype.type
-            ),
-            output / _MASK_QC: receipt.write,
-        })
         if mask_from_model:
             mask_preprocessing: JsonObject = {"recipe": "none", "filled_voxels": 0}
         else:
@@ -1150,7 +1146,14 @@ def _run_from_mask(
         )
         ct_target = output / _SYNTHETIC_CT
         label_target = output / _SYNTHETIC_LABEL
+        # Publish the masks with their CT: a rejected mask or failed generation must leave
+        # no output that blocks a rerun or sits beside an earlier run's CT.
         publish({
+            **(stage_writes or {}),
+            prepared: lambda staged: write_volume(
+                staged, mask_data, mask_affine, dtype=mask_data.dtype.type
+            ),
+            output / _MASK_QC: receipt.write,
             ct_target: lambda staged: write_volume(staged, hu_host[0, 0], affine, dtype=np.float32),
             label_target: lambda staged: write_volume(
                 staged, export_labels[0, 0], affine, dtype=mask_data.dtype.type
@@ -1261,7 +1264,7 @@ def _run_paired(
     started = time.perf_counter()
     mask_output = output.joinpath(*_MASK_STAGE_DIR)
     lineage = derive_seed_lineage(options.seed)
-    mask_stage, conditioning_qc = _run_paired_mask_stage(
+    mask_stage, conditioning_qc, stage_writes = _run_paired_mask_stage(
         output=mask_output,
         mask_weights_dir=mask_weights_dir,
         label_dict_path=label_dict_path,
@@ -1271,16 +1274,20 @@ def _run_paired(
     )
     ct_options = _from_mask_stage_options(options, lineage.ct)
     conditioning_mask = mask_stage["outputs"]["conditioning_mask"]
-    ct_stage = _run_from_mask(
-        output=output,
-        weights_dir=weights_dir,
-        mask_path=conditioning_mask,
-        options=ct_options,
-        seed=lineage.ct,
-        output_anatomy=options.anatomy,
-        mask_from_model=True,
-        conditioning_qc=conditioning_qc,
-    )
+    with TemporaryDirectory(prefix="mlx-generate-ctmr-") as scratch:
+        mask_path = Path(scratch) / _CONDITIONING_MASK
+        stage_writes[conditioning_mask](mask_path)
+        ct_stage = _run_from_mask(
+            output=output,
+            weights_dir=weights_dir,
+            mask_path=mask_path,
+            options=ct_options,
+            seed=lineage.ct,
+            output_anatomy=options.anatomy,
+            mask_from_model=True,
+            conditioning_qc=conditioning_qc,
+            stage_writes=stage_writes,
+        )
     outputs = {
         **ct_stage["outputs"],
         "conditioning_mask_qc": ct_stage["outputs"]["mask_qc"],
@@ -1340,16 +1347,15 @@ def _run_paired_mask_stage(
     size_database_path: Path,
     options: _Options,
     seed: int,
-) -> tuple[RunResult[Path], MaisiMaskQcReceipt]:
-    """Sample a mask with the learned model, post-process it, run structural QC and write it.
+) -> tuple[RunResult[Path], MaisiMaskQcReceipt, _Writes]:
+    """Sample a mask with the learned model, post-process it and run structural QC.
 
-    Writes the generated mask (requested anatomy kept, other anatomy folded into
-    body 200), the conditioning mask (full post-processed map) and the QC receipt.
-    Validate both label maps before publishing either one. The CT stage reuses
-    the full map's receipt.
+    Returns writers for the generated mask (requested anatomy kept, other anatomy
+    folded into body 200), the conditioning mask (full post-processed map) and the QC
+    receipt. The CT stage publishes them with its outputs and reuses the full map's
+    receipt.
     """
 
-    output.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
     mask_path = output / _GENERATED_MASK
     conditioning_path = output / _CONDITIONING_MASK
@@ -1423,13 +1429,13 @@ def _run_paired_mask_stage(
             processed_labels, spacing=target_spacing, orientation=MASK_ORIENTATION,
         )
         conditioning_qc.require_valid()
-        publish({
+        writes: _Writes = {
             conditioning_path: lambda staged: write_volume(
                 staged, processed_labels, affine, dtype=np.int16
             ),
             mask_path: lambda staged: write_volume(staged, host_labels, affine, dtype=np.int16),
             qc_path: receipt.write,
-        })
+        }
         peak = mx.get_peak_memory()
     except (AssetNotReadyError, MissingDependencyError):
         raise
@@ -1461,7 +1467,7 @@ def _run_paired_mask_stage(
             "peak_memory_bytes": peak,
             "mask_weights_path": mask_weights_dir.as_posix(),
         },
-    }, conditioning_qc
+    }, conditioning_qc, writes
 
 
 def parse_options(
@@ -1497,8 +1503,10 @@ def parse_options(
             "MLX NV-Generate-CT generation_mode must be paired or from_mask; "
             f"got {generation_mode!r}"
         )
-    if isinstance(anatomy, str) or not all(
-        isinstance(cast(object, value), str) for value in anatomy
+    if (
+        isinstance(anatomy, str)
+        or not isinstance(cast(object, anatomy), Sequence)
+        or not all(isinstance(cast(object, value), str) for value in anatomy)
     ):
         raise InvalidInputError("NV-Generate-CT anatomy must be a list of names")
     if any(not value.strip() for value in anatomy):
@@ -1521,6 +1529,8 @@ def parse_options(
         raise InvalidInputError("NV-Generate-CT anatomy must include every anatomy-size target")
     if isinstance(cast(object, seed), bool) or not isinstance(cast(object, seed), int) or seed < 0:
         raise InvalidInputError("NV-Generate seed must be a non-negative integer")
+    if seed >= 2**64:
+        raise InvalidInputError("NV-Generate seed must be less than 2**64")
     for field, value in (
         ("num_inference_steps", num_inference_steps),
         ("mask_generation_num_inference_steps", mask_generation_num_inference_steps),
@@ -2053,10 +2063,21 @@ def _with_mask_geometry(
         return options
     if options.anatomy_size and body_regions:
         raise InvalidInputError("body_regions cannot be combined with anatomy_size controls")
+    if (
+        isinstance(body_regions, str)
+        or not isinstance(cast(object, body_regions), Sequence)
+        or not all(isinstance(cast(object, region), str) for region in body_regions)
+    ):
+        raise InvalidInputError("body_regions must be a list of names")
     try:
-        normalize_body_region_indices(body_regions)
         shape = tuple(output_size) if output_size is not None else _MASK_SHAPE
         spacing = tuple(spacing_mm) if spacing_mm is not None else MASK_SPACING_MM
+    except TypeError as error:
+        raise InvalidInputError(
+            "output_size and spacing_mm must each have three values"
+        ) from error
+    try:
+        normalize_body_region_indices(body_regions)
         if len(shape) != 3 or len(spacing) != 3:
             raise ValueError("output_size and spacing_mm must have three values")
         if any(isinstance(v, bool) or not isinstance(cast(object, v), int) for v in shape):
@@ -2134,22 +2155,26 @@ def _run_archive_paired(
             labels, spacing=geometry.spacing, orientation=MASK_ORIENTATION, anatomy=options.anatomy,
         )
         receipt.require_valid()
-        publish({
+        stage_writes: _Writes = {
             conditioning: lambda staged: write_volume(staged, labels, affine, dtype=np.int16),
             qc: receipt.write,
-        })
+        }
     except _RUNTIME_ERRORS as error:
         raise ModelExecutionError(f"MAISI archive mask generation failed: {error}") from error
     ct_options = _from_mask_stage_options(options, lineage.ct)
-    ct = _run_from_mask(
-        output=output,
-        weights_dir=weights_dir,
-        mask_path=conditioning,
-        options=ct_options,
-        seed=lineage.ct,
-        output_anatomy=options.anatomy,
-        mask_from_model=True,
-    )
+    with TemporaryDirectory(prefix="mlx-generate-ctmr-") as scratch:
+        mask_path = Path(scratch) / _CONDITIONING_MASK
+        stage_writes[conditioning](mask_path)
+        ct = _run_from_mask(
+            output=output,
+            weights_dir=weights_dir,
+            mask_path=mask_path,
+            options=ct_options,
+            seed=lineage.ct,
+            output_anatomy=options.anatomy,
+            mask_from_model=True,
+            stage_writes=stage_writes,
+        )
     unique_labels = np.unique(labels).tolist()
     details: JsonObject = dict(ct["details"])
     _set_paired_role_metadata(

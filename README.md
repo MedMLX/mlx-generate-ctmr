@@ -198,7 +198,7 @@ The CT and its labels share the prepared mask's grid.
 | Argument | Meaning |
 | --- | --- |
 | `output_dir` | Directory for the outputs; created when missing |
-| `seed` | Non-negative integer, default 0; paired CT derives the mask and CT seeds from it |
+| `seed` | Integer from 0 to 2⁶⁴ − 1, default 0; paired CT derives the mask and CT seeds from it |
 | `num_inference_steps` | 1 to 1000; default 30 |
 | `sliding_window_size`, `sliding_window_overlap`, `autoencoder_tp_num_splits` | VAE decode windows in latent voxels (multiples of 16), overlap, and split count (1, 2, 4, 8 or 16) |
 | `overwrite` | `False` by default, which refuses to replace existing outputs |
@@ -231,7 +231,8 @@ from mlx_generate_ctmr.maisi_mlx_from_mask import (
 )
 from mlx_generate_ctmr.weights import load_network
 
-weights = Path("mlx-generate-ctmr/mr/model.safetensors")
+# A downloaded copy of the model repository's mr/ folder.
+weights = Path("ctmr-weights/mr/model.safetensors")
 vae, _ = load_network(weights, network="vae", mx=mx, configuration="mr")
 unet, scale_factor = load_network(weights, network="unet", mx=mx, configuration="mr")
 

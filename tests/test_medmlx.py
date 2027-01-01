@@ -26,6 +26,7 @@ from mlx_generate_ctmr._records import Catalog, TensorSpec
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
+_LEARNED: dict[str, object] = {"anatomy": ["liver"], "anatomy_size": {"liver": 0.3}}
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "darwin-arm64"
 
 
@@ -58,6 +59,11 @@ def test_describe_example_uses_managed_weights(
         ("mlx-generate-ctmr-mr-brain", {"overwrite": "false"}, None),
         ("mlx-generate-ctmr-mr", {"guidance_execution": "unknown"}, None),
         ("mlx-generate-ctmr-ct", {"guidance_execution": "sequential"}, None),
+        ("mlx-generate-ctmr-ct", {**_LEARNED, "output_size": 256}, None),
+        ("mlx-generate-ctmr-ct", {**_LEARNED, "spacing_mm": 1.5}, None),
+        ("mlx-generate-ctmr-ct", {**_LEARNED, "body_regions": None}, None),
+        ("mlx-generate-ctmr-ct", {**_LEARNED, "anatomy": 5}, None),
+        ("mlx-generate-ctmr-mr", {"seed": 2**64}, None),
         (
             "mlx-generate-ctmr-ct",
             {"anatomy": ["liver"], "ct_qc_statistics_path": "absent.json"},
@@ -71,6 +77,7 @@ def test_describe_example_uses_managed_weights(
     ],
     ids=[
         "path", "range", "choice", "boolean", "guidance-mode", "ct-guidance",
+        "scalar-size", "scalar-spacing", "null-regions", "scalar-anatomy", "wide-seed",
         "qc-statistics", "output-conflict",
     ],
 )
@@ -237,6 +244,66 @@ def test_structural_qc_rejection_does_not_block_corrected_mask(
             )
         assert len(peaks) == 1
         assert json.loads(Path(result["outputs"]["mask_qc"]).read_text())["valid"]
+
+
+@pytest.mark.parametrize("mode", ["from_mask", "archive"])
+def test_failed_generation_keeps_the_earlier_run(
+    mode: str, tiny_ct: Path, tmp_path: Path, metal: MlxRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CT failure after the mask is ready must not leave masks without their CT."""
+    from mlx_generate_ctmr.mask_archive import MaskCandidate, MaskGeometry
+
+    labels = np.full((16, 16, 16), 200, dtype=np.int16)
+    labels[9:13, 4:8, 4:8] = 1
+    affine = np.diag((1.5, 1.5, 1.5, 1.0))
+    mask, database = tmp_path / "input.nii", tmp_path / "database.json"
+    write_volume(mask, labels, affine, dtype=np.int16)
+    database.touch()
+    geometry = MaskGeometry((16, 16, 16), (1.5, 1.5, 1.5))
+    candidate = MaskCandidate(mask, geometry, frozenset({1, 200}), None)
+
+    def archive(_database: Path, _directory: Path) -> tuple[MaskCandidate, ...]:
+        return (candidate,)
+
+    def select(
+        _candidates: object, **_options: object
+    ) -> tuple[MaskCandidate, HostArray, HostArray]:
+        return candidate, labels, affine
+
+    monkeypatch.setattr(medmlx, "load_mask_archive", archive)
+    monkeypatch.setattr(medmlx, "select_archive_mask", select)
+    controls: dict[str, object] = (
+        {"label_map_path": mask}
+        if mode == "from_mask"
+        else {"anatomy": ["liver"], "mask_database_path": database, "mask_directory": tmp_path}
+    )
+    output = tmp_path / "out"
+
+    def draw(seed: int, *, overwrite: bool = False) -> medmlx.RunResult[str]:
+        return cast("Callable[..., medmlx.RunResult[str]]", medmlx.run)(
+            model="mlx-generate-ctmr-ct", output_dir=output, weights_path=tiny_ct,
+            ct_intensity_qc=False, num_inference_steps=1, seed=seed, overwrite=overwrite,
+            **controls,
+        )
+
+    def fail(*_arguments: object, **_options: object) -> None:
+        raise RuntimeError("Metal ran out of memory")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(medmlx, "decode_ct_latent_ncdhw", fail)
+        with pytest.raises(ModelExecutionError, match="out of memory"):
+            draw(1)
+    assert not any(path.is_file() for path in output.rglob("*"))
+    result = draw(1)
+    saved = {path: path.read_bytes() for path in output.rglob("*") if path.is_file()}
+    assert {str(path) for path in saved} >= set(result["outputs"].values())
+    labels[9:13, 8:12, 8:12] = 1
+    write_volume(mask, labels, affine, dtype=np.int16)
+    with monkeypatch.context() as broken:
+        broken.setattr(medmlx, "decode_ct_latent_ncdhw", fail)
+        with pytest.raises(ModelExecutionError, match="out of memory"):
+            draw(2, overwrite=True)
+    assert {path: path.read_bytes() for path in output.rglob("*") if path.is_file()} == saved
 
 
 def test_from_mask_end_to_end_on_metal(tiny_ct: Path, tmp_path: Path, metal: MlxRuntime) -> None:

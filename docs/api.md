@@ -75,7 +75,7 @@ For CT, each generated image is checked against per-region median HU statistics 
 - `body_regions`: Body-region filters for archive-based paired CT; cannot be combined with anatomy-size controls.
 - `mask_database_path`: Candidate-mask database for archive-based paired CT.
 - `mask_directory`: Directory containing the candidate masks for archive-based paired CT.
-- `seed`: Nonnegative root seed; paired CT derives separate mask and CT seeds.
+- `seed`: Nonnegative root seed below 2**64; paired CT derives separate mask and CT seeds.
 - `num_inference_steps`: Image-generation steps, 1..1000; None uses the default.
 - `mask_generation_num_inference_steps`: Learned paired CT mask steps, 1..1000. Requires `anatomy_size`.
 - `sliding_window_size`: Three positive multiples of 16 for latent decoding, or None for the configuration default.
