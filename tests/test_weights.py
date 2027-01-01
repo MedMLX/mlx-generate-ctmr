@@ -8,12 +8,13 @@ import numpy as np
 import pytest
 from _contracts import WeightContract
 from _native_fixture import write_native
+from numerical import as_numpy
 from safetensors.numpy import load_file, save_file
 
 from mlx_generate_ctmr import maisi_mlx_mask_weights as mask_contract
 from mlx_generate_ctmr import maisi_mlx_weights as image_contract
 from mlx_generate_ctmr import weights
-from mlx_generate_ctmr._arrays import HostArray, NumericArray, as_numpy
+from mlx_generate_ctmr._arrays import HostArray, NumericArray
 from mlx_generate_ctmr._records import Catalog, TensorSpec
 
 if TYPE_CHECKING:

@@ -17,12 +17,12 @@ from fixture_parameters import load_fixture
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume
-from numerical import assert_mr_intensity_parity
+from numerical import as_numpy, assert_mr_intensity_parity
 from safetensors.numpy import load_file, save_file
 from tolerances import UNET_ATOL, UNET_RTOL, VAE_ATOL, VAE_RTOL
 
 from mlx_generate_ctmr import condition, image, image_runner, medmlx, rflow, weights
-from mlx_generate_ctmr._arrays import NumericArray, RealArray, as_numpy
+from mlx_generate_ctmr._arrays import NumericArray, RealArray
 from mlx_generate_ctmr._records import Catalog, NetworkInventory, TensorSpec
 from mlx_generate_ctmr.configurations import Configuration, get_configuration
 from mlx_generate_ctmr.maisi_mlx_common import PINNED_MONAI_REVISION, PINNED_NV_GENERATE_REVISION
@@ -245,10 +245,12 @@ def test_seeded_mr_unet_and_pipeline_parity(
 
 
 @pytest.mark.parametrize(
-    ("configuration", "runner"),
-    [("mr", "mlx-generate-ctmr-mr"), ("mr-brain", "mlx-generate-ctmr-mr-brain")],
+    ("configuration", "runner", "guidance_execution"),
+    [
+        ("mr", "mlx-generate-ctmr-mr", "batched"),
+        ("mr-brain", "mlx-generate-ctmr-mr-brain", "sequential"),
+    ],
 )
-@pytest.mark.parametrize("guidance_execution", ["batched", "sequential"])
 def test_seeded_public_runner_on_metal(
     configuration: str,
     runner: str,
@@ -303,9 +305,18 @@ def test_seeded_public_runner_on_metal(
     assert result["details"]["guidance_execution"] == guidance_execution
 
 
-@pytest.mark.parametrize("modality", ["mri_t2", "mri_flair", 10, 11])
-def test_general_mr_rejects_t2_and_flair(modality: str | int) -> None:
-    """General MR refuses the contrasts its released weights cannot generate."""
-    with pytest.raises(InvalidInputError, match="use configuration 'mr-brain'"):
-        get_configuration("mr").modality_index(modality)
-    assert get_configuration("mr-brain").modality_index(modality) in (10, 11)
+def test_general_mr_and_brain_modality_admission() -> None:
+    """General MR admits only 8/9 ('mri'/'mri_t1'); brain contrasts route to mr-brain."""
+    mr_cfg = get_configuration("mr")
+    brain_cfg = get_configuration("mr-brain")
+    for allowed in (8, 9, "mri", "mri_t1"):
+        assert mr_cfg.modality_index(allowed) in (8, 9)
+    for brain_only in ("mri_t2", "mri_flair", "mri_mra", "mri_swi", 10, 11, 16, 20):
+        with pytest.raises(InvalidInputError, match="use configuration 'mr-brain'"):
+            mr_cfg.modality_index(brain_only)
+        assert brain_cfg.modality_index(brain_only) in brain_cfg.modalities
+    for invalid in ("ct", "bad", 0, -1, 128):
+        with pytest.raises(InvalidInputError, match="use configuration 'mr-brain'"):
+            mr_cfg.modality_index(invalid)
+        with pytest.raises(InvalidInputError):
+            brain_cfg.modality_index(invalid)

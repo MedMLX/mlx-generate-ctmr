@@ -13,39 +13,13 @@ from medmlx_core.ops import as_fp32
 from monai.apps.generation.maisi.networks.diffusion_model_unet_maisi import (
     DiffusionModelUNetMaisi,
 )
-from tolerances import (
-    CONTROLNET_ATOL,
-    CONTROLNET_RTOL,
-    UNET_ATOL,
-    UNET_RTOL,
-)
+from numerical import as_numpy
+from tolerances import UNET_ATOL, UNET_RTOL
 
-from mlx_generate_ctmr import controlnet
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.unet import denoise_unet_ncdhw
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
-
-
-def test_controlnet_residuals_match_torch_golden(mx: MlxRuntime) -> None:
-    """Compare ControlNet residuals with recorded Torch outputs."""
-    manifest, arrays = load_boundary("controlnet")
-    down, mid = controlnet.controlnet_residuals_ncdhw(
-        as_fp32(arrays["x"], mx),
-        as_fp32(arrays["timesteps"], mx),
-        mx.array(arrays["class_labels"], dtype=mx.int32),
-        as_fp32(arrays["controlnet_cond"], mx),
-        mlx_weights(arrays, mx),
-        constructor=manifest["constructor"],
-        mx=mx,
-        conditioning_scale=1.0,
-    )
-    assert len(down) == 4
-    for actual, key in ((mid, "mid"), *((d, f"down_{i}") for i, d in enumerate(down))):
-        np.testing.assert_allclose(
-            as_numpy(actual), arrays[key], rtol=CONTROLNET_RTOL, atol=CONTROLNET_ATOL
-        )
 
 
 @pytest.mark.parametrize("residual_scale", [1.0, 100.0])

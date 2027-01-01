@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import TYPE_CHECKING, cast
+
 import numpy as np
 from tolerances import VAE_ATOL, VAE_RTOL
 
 from mlx_generate_ctmr._arrays import NumericArray
+
+if TYPE_CHECKING:
+    from mlx_generate_ctmr._types import Array
+
+as_numpy = cast("Callable[[Array], NumericArray]", np.asarray)
 
 
 def assert_mr_intensity_parity(actual: NumericArray, reference_decoded: NumericArray):

@@ -11,9 +11,9 @@ from _torch import RFlowStep, from_numpy
 from golden_fixtures import load_boundary
 from medmlx_core.ops import as_fp32
 from monai.networks.schedulers.rectified_flow import RFlowScheduler
+from numerical import as_numpy
 from tolerances import UNET_ATOL, UNET_RTOL
 
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.rflow import sample_rflow, set_timesteps_rflow, step_rflow
 
 if TYPE_CHECKING:

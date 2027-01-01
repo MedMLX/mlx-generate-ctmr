@@ -19,7 +19,6 @@ from medmlx_core.layout import require_ncdhw
 from mlx_generate_ctmr import fast_fp32
 from mlx_generate_ctmr.ddpm import (
     build_scaled_linear_schedule_arrays,
-    ddpm_step_arrays,
     run_ddpm_loop,
     validate_scaled_linear_arrays,
 )
@@ -163,38 +162,6 @@ def initialize_mask_noise_latents_ncdhw(
     return latent
 
 
-def ddpm_step(
-    model_output: Array,
-    timestep: int,
-    sample: Array,
-    schedule: MaskDdpmSchedule,
-    *,
-    mx: MlxRuntime,
-    noise: Array | None = None,
-) -> tuple[Array, Array]:
-    """One epsilon-prediction, fixed-small-variance, no-clip DDPM reverse step.
-
-    ``model_output`` (predicted noise) and ``sample`` are ``(N, C, D, H, W)``;
-    ``timestep`` is an integer index into the schedule. Returns
-    ``(prev_sample, pred_original)``. Noise is added only for ``timestep > 0``, from
-    ``noise`` if given, otherwise from MLX's global RNG.
-    """
-
-    _validate_schedule(schedule, require_timesteps=False)
-    return ddpm_step_arrays(
-        model_output,
-        timestep,
-        sample,
-        schedule.betas,
-        schedule.alphas,
-        schedule.alphas_cumprod,
-        label="ddpm",
-        schedule_label="DDPM",
-        mx=mx,
-        noise=noise,
-    )
-
-
 def sample_ddpm(
     latent: Array,
     predict_eps: Callable[[Array, int], Array],
@@ -212,7 +179,7 @@ def sample_ddpm(
     """
 
     require_ncdhw(latent, name="ddpm latent")
-    _validate_schedule(schedule, require_timesteps=True)
+    _validate_schedule(schedule)
     if step_noises is not None and len(step_noises) != int(schedule.timesteps.shape[0]):
         raise ValueError(
             f"step_noises length {len(step_noises)} != timesteps {int(schedule.timesteps.shape[0])}"
@@ -372,16 +339,8 @@ def sample_mask_labels_ncdhw(
     return latent, labels
 
 
-def _validate_schedule(
-    schedule: MaskDdpmSchedule,
-    *,
-    require_timesteps: bool,
-) -> None:
-    """Require the pinned epsilon/fixed_small/no-clip schedule with exact beta arrays.
-
-    When `require_timesteps` is set, the selected inference timesteps must also be
-    the pinned schedule for the same number of steps.
-    """
+def _validate_schedule(schedule: MaskDdpmSchedule) -> None:
+    """Require the pinned epsilon/fixed_small/no-clip schedule and selected timesteps."""
     if schedule.prediction_type != PRODUCTION_MASK_PREDICTION_TYPE:
         raise ValueError("paired-mask DDPM schedule must use epsilon prediction")
     if schedule.variance_type != PRODUCTION_MASK_VARIANCE_TYPE:
@@ -394,11 +353,8 @@ def _validate_schedule(
         schedule.alphas_cumprod,
         label="paired-mask DDPM",
     )
-    if require_timesteps:
-        if schedule.timesteps.ndim != 1:
-            raise ValueError("paired-mask DDPM timesteps must be a one-dimensional schedule")
-        expected = build_mask_ddpm_schedule(num_inference_steps=int(schedule.timesteps.size))
-        if not np.array_equal(schedule.timesteps, expected.timesteps):
-            raise ValueError(
-                "paired-mask DDPM timesteps must match the pinned selected-step schedule"
-            )
+    if schedule.timesteps.ndim != 1:
+        raise ValueError("paired-mask DDPM timesteps must be a one-dimensional schedule")
+    expected = build_mask_ddpm_schedule(num_inference_steps=int(schedule.timesteps.size))
+    if not np.array_equal(schedule.timesteps, expected.timesteps):
+        raise ValueError("paired-mask DDPM timesteps must match the pinned selected-step schedule")

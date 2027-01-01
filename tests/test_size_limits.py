@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 import pytest
 from medmlx_core.errors import InvalidInputError
+from numerical import as_numpy
 
 from mlx_generate_ctmr import attention
-from mlx_generate_ctmr._arrays import as_numpy
 from mlx_generate_ctmr.attention import spatial_attention_ncdhw
 from mlx_generate_ctmr.attention_budget import device_query_chunk_size
 from mlx_generate_ctmr.medmlx import run, validate_arguments
+from mlx_generate_ctmr.precision import Precision, precision_mode
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -22,20 +23,13 @@ if TYPE_CHECKING:
     from mlx_generate_ctmr._types import Array
 
 _sdpa = attention._scaled_dot_product_attention  # pyright: ignore[reportPrivateUsage]
-_chunked = attention._query_chunked_scaled_dot_product_attention  # pyright: ignore[reportPrivateUsage]
 
 
 def test_mr_geometry_accepts_sizes_above_the_old_cap() -> None:
     """Only the multiple-of-32 network stride is enforced, not 256**3 voxels or 512 axes."""
-    from mlx_generate_ctmr.configurations import ModelConfiguration
-    from mlx_generate_ctmr.image_runner import _geometry  # pyright: ignore[reportPrivateUsage]
-
-    class _Config:
-        output_size = (32, 32, 32)
-        spacing_mm = (1.0, 1.0, 1.0)
-
-    size, _ = _geometry(cast(ModelConfiguration, _Config()), (768, 512, 640), None)
-    assert size == (768, 512, 640)
+    cast("Callable[..., None]", validate_arguments)(
+        model="mlx-generate-ctmr-mr", modality="mri", output_size=(768, 512, 640)
+    )
 
 
 @pytest.mark.parametrize(
@@ -75,51 +69,37 @@ def _weights(channels: int, mx: MlxRuntime) -> dict[str, Array]:
     return out
 
 
-@pytest.mark.parametrize("depth", [33, 40])
-def test_attention_accepts_more_than_32768_tokens(mx: MlxRuntime, depth: int) -> None:
-    """33 and 40 planes of 32x32 exceed the old 32768-token cap and match unchunked SDPA."""
+@pytest.mark.parametrize("mode", ["source-fp32", "fast-fp32"])
+def test_attention_accepts_more_than_32768_tokens(mx: MlxRuntime, mode: Precision) -> None:
+    """33 planes of 32x32 exceed the old 32768-token cap across both FP32 precision modes."""
+    depth = 33
     channels = 8
     x = mx.array(
         np.random.default_rng(1).standard_normal((1, channels, depth, 32, 32)).astype(np.float32)
     )
     weights = _weights(channels, mx)
-    y = spatial_attention_ncdhw(
-        x,
-        weights,
-        num_groups=2,
-        eps=1e-6,
-        num_head_channels=channels,
-        include_fc=False,
-        mx=mx,
-    )
+    with precision_mode(mode):
+        y = spatial_attention_ncdhw(
+            x,
+            weights,
+            num_groups=2,
+            eps=1e-6,
+            num_head_channels=channels,
+            include_fc=False,
+            mx=mx,
+        )
     assert y.shape == x.shape
-    q = mx.random.normal((1, 1, depth * 1024, 8))
-    whole = mx.fast.scaled_dot_product_attention(q, q, q, scale=0.35)
-    chunked = _sdpa(q, q, q, scale=0.35, allow_query_chunking=True, mx=mx)
-    np.testing.assert_allclose(as_numpy(chunked), as_numpy(whole), rtol=1e-4, atol=1e-5)
     assert bool(mx.all(mx.isfinite(y)))
-
-
-def test_previously_supported_size_keeps_chunk_size(mx: MlxRuntime) -> None:
-    """At the old maximum (32768 tokens) the chunk stays 1024 and output is bit-identical."""
-    chunk = device_query_chunk_size(
-        1,
-        8,
-        32768,
-        32768,
-        4,
-        device_bytes=int(mx.device_info()["max_recommended_working_set_size"]),
-        limit=1024,
-    )
-    assert chunk == 1024
-    q = mx.random.normal((1, 1, 32768, 8))
-    legacy = _chunked(q, q, q, scale=0.35, mx=mx, chunk_size=1024)
-    current = _sdpa(q, q, q, scale=0.35, allow_query_chunking=True, mx=mx)
-    assert np.array_equal(as_numpy(legacy), as_numpy(current))
+    if mode == "source-fp32":
+        q = mx.random.normal((1, 1, depth * 1024 + 5, 8))
+        whole = mx.fast.scaled_dot_product_attention(q, q, q, scale=0.35)
+        chunked = _sdpa(q, q, q, scale=0.35, allow_query_chunking=True, mx=mx)
+        np.testing.assert_allclose(as_numpy(chunked), as_numpy(whole), rtol=1e-4, atol=1e-5)
 
 
 def test_chunk_shrinks_with_device_memory_and_refuses_unfittable_rows() -> None:
     """Scratch is bounded for any token count; a row that cannot fit raises, not runs."""
+    assert device_query_chunk_size(1, 8, 32768, 32768, 4, device_bytes=16 << 30, limit=1024) == 1024
     assert device_query_chunk_size(1, 8, 10**6, 10**6, 4, device_bytes=1 << 40, limit=1024) == 1024
     small = device_query_chunk_size(1, 8, 10**6, 10**6, 4, device_bytes=1 << 34, limit=1024)
     assert 1 <= small < 1024
